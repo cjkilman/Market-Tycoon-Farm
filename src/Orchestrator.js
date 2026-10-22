@@ -17,6 +17,59 @@ const MARKET_NAMED_RANGE = 'NR_MARKET_DATA';
 const RETRY_DELAY_MS = 30 * 1000;
 const PROP_KEY_FINALIZER_STEP = 'marketDataFinalizeStep';
 
+const STATE_FLAGS = {
+  NEW_RUN: 'NEW_RUN',
+  PROCESSING: 'PROCESSING',
+  FINALIZING: 'FINALIZING'
+};
+
+const STANDARD_INTERVAL = 3600000; // 60m default
+const STANDARD_SHORT_INTERVAL = 3000000; //50 mins
+const JOB_QUEUE = [
+  { name: 'cacheAllCorporateAssetsTrigger', interval: STANDARD_SHORT_INTERVAL, heavyweight: true },
+  { name: 'TransactionsAndJournalSync', interval: STANDARD_INTERVAL, heavyweight: false },
+
+  // Massive API fetching and ledger writing - isolate to its own tick
+  { name: 'runIndustryLedgerPhase', interval: STANDARD_INTERVAL, heavyweight: true },
+
+  { name: 'runLootDeltaPhase', interval: STANDARD_INTERVAL * 4, heavyweight: false },
+
+  // Massive array math and sheet writing - isolate to its own tick
+  { name: 'runUnifiedTycoonPipeline', interval: STANDARD_INTERVAL, heavyweight: true },
+
+  { name: 'syncCorpBlueprintsV12', interval: STANDARD_INTERVAL, heavyweight: false },
+
+  // Daily cleanup routines handle huge datasets, safer to isolate them
+  { name: 'runMaterialLedgerMaintenance', interval: 86400000, heavyweight: true },
+  { name: 'runSalesLedgerMaintenance', interval: 86400000, heavyweight: true }
+  //{ name: 'runDowntimeMaintenance', interval: 86400000, heavyweight: true }
+];
+
+function ensureMaintenanceJitter() {
+  const SCRIPT_PROP = PropertiesService.getScriptProperties();
+  const NOW_MS = Date.now();
+
+  // 12 hours in milliseconds
+  const TWELVE_HOURS_MS = 12 * 60 * 60 * 1000;
+
+  // Stagger Material Ledger Maintenance if never set
+  const matKey = 'LAST_RUN_runMaterialLedgerMaintenance';
+  if (!SCRIPT_PROP.getProperty(matKey)) {
+    // Set last run to 24h ago minus a random offset up to 24h
+    const randomOffset = Math.floor(Math.random() * 86400000);
+    SCRIPT_PROP.setProperty(matKey, (NOW_MS - randomOffset).toString());
+  }
+
+  // Stagger Sales Ledger Maintenance, ensuring it's offset by roughly 12 hours from Material
+  const salesKey = 'LAST_RUN_runSalesLedgerMaintenance';
+  if (!SCRIPT_PROP.getProperty(salesKey)) {
+    const matLastRun = parseInt(SCRIPT_PROP.getProperty(matKey), 10);
+    // Place sales roughly 12 hours away from material ledger
+    const staggeredTime = matLastRun - TWELVE_HOURS_MS + (Math.random() * 3600000); // 12h +/- 30m jitter
+    SCRIPT_PROP.setProperty(salesKey, staggeredTime.toString());
+  }
+}
+
 /**
  * Generates a clean console report showing exactly when all systems
  * are scheduled to trigger next based on current Script Properties.
@@ -29,11 +82,11 @@ function reportOrchestratorTimes() {
   function formatTime(targetMs) {
     const diff = targetMs - now;
     if (diff <= 0) return "Ready (Will fire next tick)";
-    
+
     const hours = Math.floor(diff / 3600000);
     const mins = Math.floor((diff % 3600000) / 60000);
     const secs = Math.floor((diff % 60000) / 1000);
-    
+
     if (hours > 0) return `${hours}h ${mins}m ${secs}s`;
     return `${mins}m ${secs}s`;
   }
@@ -51,7 +104,7 @@ function reportOrchestratorTimes() {
 
   console.log(">>> MARKET DATA ENGINE");
   console.log(`Current Step        : ${marketStep}`);
-  
+
   if (marketCooldown > now) {
     console.log(`Status              : [PENALTY BOX] Cooldown lifts in ${formatTime(marketCooldown)}`);
   } else if (marketLease > now && marketStep !== 'IDLE' && marketStep !== 'NEW_RUN') {
@@ -67,19 +120,11 @@ function reportOrchestratorTimes() {
   const queueIndex = SCRIPT_PROP.getProperty('MAINTENANCE_QUEUE_INDEX') || '0';
   console.log(`Next Job in Queue Array Index: [${queueIndex}]`);
 
-  const jobQueue = [
-    { name: 'cacheAllCorporateAssetsTrigger', interval: 3600000 },
-    { name: 'TransactionsAndJournalSync', interval: 3600000 },
-    { name: 'runIndustryLedgerPhase', interval: 3600000 },
-    { name: 'runLootDeltaPhase', interval: 3600000 },
-    { name: 'runUnifiedTycoonPipeline', interval: 3600000 },
-    { name: 'runDowntimeMaintenance', interval: 86400000 } // 24h
-  ];
 
-  jobQueue.forEach(job => {
+  JOB_QUEUE.forEach(job => {
     const lastRunTs = parseInt(SCRIPT_PROP.getProperty('LAST_RUN_' + job.name) || '0', 10);
     const nextRunTarget = lastRunTs + job.interval;
-    
+
     // Check for active specific leases (if a job stalled mid-execution)
     const activeLease = parseInt(SCRIPT_PROP.getProperty(job.name + '_LEASE') || '0', 10);
     let leaseTag = "";
@@ -142,89 +187,81 @@ function clearAllUserProperties() {
   Logger.log("All User Properties have been cleared.");
 }
 
-/**
- * Clears all Document Properties (stored per spreadsheet/doc).
- */
-function clearAllDocumentProperties() {
-  const documentProperties = PropertiesService.getDocumentProperties();
-  documentProperties.deleteAllProperties();
-  Logger.log("All Document Properties have been cleared.");
-}
 
-// --- TIME GATING CONSTANTS ---
-const HOURLY_RUN_INTERVAL_MS = 60 * 60 * 1000;
-const JOURNAL_RUN_INTERVAL_MS = 10 * 60 * 1000;
-const PROP_KEY_LAST_RUN_TS = 'MAINTENANCE_LAST_RUN_TS_';
-const PROP_KEY_HISTORY_DONE = 'HISTORY_PULL_COMPLETED_DATE';
-
-if (typeof GLOBAL_STATE_KEY === 'undefined') {
-  var GLOBAL_STATE_KEY = 'GLOBAL_SYSTEM_STATE';
-}
-
-// State Machine Constants
-const STATE_FLAGS = {
-  NEW_RUN: 'NEW_RUN',
-  PROCESSING: 'PROCESSING',
-  FINALIZING: 'FINALIZING'
-};
-const PROP_KEY_SETUP_STAGE = 'marketDataSetupStage';
-
-function FORCE_RESTORE_RUNNING_STATE() {
-  const SCRIPT_PROP = PropertiesService.getScriptProperties();
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-
-  // 1. Force the system state back to RUNNING
-  SCRIPT_PROP.setProperty('GLOBAL_SYSTEM_STATE', 'RUNNING');
-
-  // 2. Force the sheet to wake up (in case it was paused)
-  try {
-    wakeUpSheet(ss);
-  } catch (e) {
-    console.error("Wakeup failed, but state is reset. Proceeding.");
-  }
-
-  // 3. Clear the market engine lock to allow fresh start
-  _resetMarketDataJobState(null);
-
-  console.log("CRITICAL: System forced back to RUNNING state.");
-}
 
 /**
- * Replaces IMPORTRANGE. Fetches static market prices from the external hub via Named Range.
- * Optimized: Eliminates grid mutations, minimizes latency, runs silently.
+ * Replaces IMPORTRANGE. Fetches static market prices via Advanced Sheets API.
+ * 100% immune to openById() memory crashes and file-lock timeouts.
  */
 function fetchFilteredPricesSync(ss) {
   const LOG = typeof LoggerEx !== 'undefined' ? LoggerEx.withTag('PRICE_SYNC') : console;
 
   // --- CONFIGURATION ---
   const SOURCE_SHEET_ID = "1L37sYZPznkNu3EJy554nmaclXQl6DpvERc_N6ans76M";
-  const REMOTE_RANGE_NAME = "filtered_prices_Data"; 
+  const REMOTE_RANGE_NAME = "filtered_prices_Data";
   const TARGET_SHEET_NAME = "market price Tracker";
   const LOCAL_RANGE_NAME = "NR_MARKET_MEDIAN_DATA";
 
-  if (!ss) ss = SpreadsheetApp.getActiveSpreadsheet();
+  ss = (ss && typeof ss.getSheetByName === 'function') ? ss : SpreadsheetApp.getActiveSpreadsheet();
 
   try {
-    LOG.info("Connecting to external price database...");
+    LOG.info("Connecting to external price database via REST API...");
 
-    // 1. Fetch Remote Range
-    const sourceBook = SpreadsheetApp.openById(SOURCE_SHEET_ID);
-    const sourceRange = sourceBook.getRangeByName(REMOTE_RANGE_NAME);
+    let rawValues = [];
+    let apiResponse = null;
 
-    if (!sourceRange) {
-      throw new Error(`External Named Range '${REMOTE_RANGE_NAME}' not found!`);
+    // 1. RETRY LOOP USING DIRECT REST API (Bypasses openById completely)
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        // This is the magic bullet. Grabs JUST the data, no workbook overhead.
+        apiResponse = Sheets.Spreadsheets.Values.get(SOURCE_SHEET_ID, REMOTE_RANGE_NAME);
+        if (apiResponse && apiResponse.values && apiResponse.values.length > 0) {
+          rawValues = apiResponse.values;
+          break; // Found the data!
+        }
+      } catch (apiError) {
+        LOG.warn(`[ATTEMPT ${attempt}] API fetch failed or busy: ${apiError.message}. Waiting 3s...`);
+      }
+      Utilities.sleep(3000);
     }
 
-    // 2. In-Memory Processing
-    const rawValues = sourceRange.getValues();
-    const dataToWrite = rawValues.filter(row => row[0] !== "" && row[0] != null);
-    
+    if (rawValues.length === 0) {
+      throw new Error(`External Named Range '${REMOTE_RANGE_NAME}' is completely empty or missing!`);
+    }
+
+    // 2. In-Memory Processing & Type Sanitization
+    const dataToWrite = rawValues.filter(row => row[0] !== "" && row[0] != null).map((row, rowIndex) => {
+      // Keep headers untouched, sanitize data rows
+      if (rowIndex === 0) return row;
+
+      return row.map((val, colIndex) => {
+        // Leave type_id (col 0) alone
+        if (colIndex === 0) return val;
+
+        // If it's a string containing "ISK" or commas, strip them and convert to float
+        if (typeof val === 'string') {
+          const cleanVal = val.replace(/ISK|,/g, '').trim();
+          const num = parseFloat(cleanVal);
+          return isNaN(num) ? val : num;
+        }
+        return val;
+      });
+    });
     const requiredRows = dataToWrite.length;
-    if (requiredRows === 0) {
-      LOG.warn("Fetch aborted: No valid data found in remote named range.");
+    const requiredCols = dataToWrite[0].length;
+
+    // Handle Empty/Header-Only State
+    if (requiredRows === 1) {
+      LOG.warn(`Upstream published an empty state (1 row). Is the EVE ESI Engine running? Clearing local data.`);
+      let targetSheet = ss.getSheetByName(TARGET_SHEET_NAME);
+      if (targetSheet) {
+        const currentMax = targetSheet.getMaxRows();
+        if (currentMax > 2) {
+          targetSheet.getRange(2, 1, currentMax - 1, requiredCols).clearContent();
+        }
+      }
       return;
     }
-    const requiredCols = dataToWrite[0].length;
 
     // 3. Prepare Target Canvas
     let targetSheet = ss.getSheetByName(TARGET_SHEET_NAME);
@@ -233,27 +270,30 @@ function fetchFilteredPricesSync(ss) {
       LOG.info(`Created new target sheet: ${TARGET_SHEET_NAME}`);
     }
 
-    const initialMaxRows = targetSheet.getMaxRows();
-    const initialMaxCols = targetSheet.getMaxColumns();
+    const currentRows = targetSheet.getMaxRows();
+    const currentCols = targetSheet.getMaxColumns();
 
-    // Expand sheet bounds to prevent out-of-bounds crash (Added Column Protection)
-    if (initialMaxRows < requiredRows) {
-      targetSheet.insertRowsAfter(initialMaxRows, requiredRows - initialMaxRows);
-    }
-    if (initialMaxCols < requiredCols) {
-      targetSheet.insertColumnsAfter(initialMaxCols, requiredCols - initialMaxCols);
+    // Column adjustments
+    if (currentCols < requiredCols) {
+      targetSheet.insertColumnsAfter(currentCols, requiredCols - currentCols);
     }
 
-    targetSheet.clearContents();
+    // Row Adjustments with THRESHOLD BLOAT CONTROL
+    if (currentRows < requiredRows) {
+      targetSheet.insertRowsAfter(currentRows, requiredRows - currentRows);
+    } else if (currentRows > requiredRows + 500) {
+      const rowsToDelete = currentRows - requiredRows;
+      targetSheet.deleteRows(requiredRows + 1, rowsToDelete);
+      LOG.info(`[BLOAT CONTROL] Pruned ${rowsToDelete} trailing blank rows.`);
+    }
 
     // 4. Single Batch Write
+    targetSheet.clearContents();
     const finalRange = targetSheet.getRange(1, 1, requiredRows, requiredCols);
     finalRange.setValues(dataToWrite);
 
-   // 5. Update Local Named Range (Optimized Single API Call)
+    // 5. Update Local Named Range
     ss.setNamedRange(LOCAL_RANGE_NAME, finalRange);
-    LOG.info(`Updated/Created Named Range: ${LOCAL_RANGE_NAME}`);
-
     LOG.info(`Price Sync Complete. Wrote ${requiredRows} rows.`);
 
   } catch (e) {
@@ -263,7 +303,7 @@ function fetchFilteredPricesSync(ss) {
 
 function scheduleOneTimeTrigger(functionName, delayMs, force) {
   if (typeof functionName !== 'string' || functionName.trim() === '') {
-    throw new Error(`CRITICAL SCHEDULER ERROR: Invalid function name provided.`);
+    throw new Error("CRITICAL SCHEDULER ERROR: Invalid function name provided.");
   }
 
   const SCRIPT_PROP = PropertiesService.getScriptProperties();
@@ -271,10 +311,13 @@ function scheduleOneTimeTrigger(functionName, delayMs, force) {
 
   try {
     deleteTriggersByName(functionName);
+
+    // Exempt finalizer revival from maintenance blocking
     if (!force && systemState === 'MAINTENANCE') {
       console.warn(`Blocking trigger for ${functionName}: MAINTENANCE mode.`);
       return;
     }
+
     ScriptApp.newTrigger(functionName).timeBased().after(delayMs).create();
     console.log(`Created trigger for ${functionName} in ~${Math.round(delayMs / 60000)} min.`);
   } catch (e) {
@@ -297,116 +340,149 @@ function DEBUG_REMOTE_FILE_STRUCTURE() {
     console.error("Target sheet not found!");
   }
 }
-/**
- * Grabs Regional Pricing from Market Price Tracker.
- * UPGRADED: Pulls sanitized client data, handles 6-column schema, and safely catches missing ranges.
- * (Formatting block stripped for speed)
- */
+
 function syncESIRegionData(ss) {
   const log = typeof LoggerEx !== 'undefined' ? LoggerEx.withTag('REGION_SYNC') : console;
   const sourceId = "1L37sYZPznkNu3EJy554nmaclXQl6DpvERc_N6ans76M";
 
-  // --- CONFIGURATION ---
   const targetSheetName = "ESI_Region";
-  const REMOTE_RANGE_NAME = "MarketResultESI_Region_market_orders"; 
+  const REMOTE_RANGE_NAME = "MarketResultESI_Region_market_orders";
   const LOCAL_RANGE_NAME = "ESI_Region_Data";
 
-  if (!ss) ss = SpreadsheetApp.getActiveSpreadsheet();
+  ss = (ss && typeof ss.getSheetByName === 'function') ? ss : SpreadsheetApp.getActiveSpreadsheet();
   const targetSheet = ss.getSheetByName(targetSheetName);
 
   if (!targetSheet) {
     log.warn(`Target sheet '${targetSheetName}' not found. Aborting.`);
-    return;
+    return false; // UPDATED: Signal failure to orchestrator
   }
 
   try {
-    const sourceBook = SpreadsheetApp.openById(sourceId);
-    const remoteRange = sourceBook.getRangeByName(REMOTE_RANGE_NAME);
+    log.info("Connecting to external region database via REST API...");
 
-    // SAFETY CHECK: Catch missing remote range before trying to read values
-    if (!remoteRange) {
-      throw new Error(`Remote Named Range '${REMOTE_RANGE_NAME}' not found on the source spreadsheet!`);
+    let sourceData = [];
+    let apiResponse = null;
+
+    // 1. RETRY LOOP USING DIRECT REST API
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        apiResponse = Sheets.Spreadsheets.Values.get(sourceId, REMOTE_RANGE_NAME);
+        if (apiResponse && apiResponse.values && apiResponse.values.length > 0) {
+          sourceData = apiResponse.values;
+          break;
+        }
+      } catch (apiError) {
+        log.warn(`[ATTEMPT ${attempt}] API fetch failed or busy: ${apiError.message}. Waiting 3s...`);
+      }
+      Utilities.sleep(3000);
     }
 
-    const sourceData = remoteRange.getValues();
-
-    if (sourceData.length < 2) {
-      log.warn("Source data is empty (less than 2 rows). Aborting sync.");
-      return;
+    // SAFETY CHECK 1: If fetch failed completely, abort safely without touching existing data
+    if (sourceData.length === 0) {
+      log.error(`[ABORT] Failed to read Remote Named Range '${REMOTE_RANGE_NAME}'. Preserving existing local data.`);
+      return false; // UPDATED: Signal failure to orchestrator
     }
 
     const requiredRows = sourceData.length;
     const requiredCols = sourceData[0].length;
+
+    // SAFETY CHECK 2: If upstream sent an empty/header-only state, do NOT wipe local data
+    if (requiredRows <= 1) {
+      log.warn(`[ABORT] Upstream published an empty state (${requiredRows} rows). Preserving existing local data to prevent data loss.`);
+      return false; // UPDATED: Signal failure to orchestrator
+    }
+
+    // --- ONLY NOW DO WE MODIFY THE SHEET (TRANSACTIONAL COMMIT) ---
     const currentRows = targetSheet.getMaxRows();
     const currentCols = targetSheet.getMaxColumns();
 
-    // 1. Ensure columns match
+    // Column adjustments
     if (currentCols < requiredCols) {
       targetSheet.insertColumnsAfter(currentCols, requiredCols - currentCols);
     } else if (currentCols > requiredCols) {
       targetSheet.deleteColumns(requiredCols + 1, currentCols - requiredCols);
     }
 
-    // 2. Ensure rows match safely using the non-frozen row rule
+    // Row adjustments with Threshold Bloat Control
     const frozenRows = targetSheet.getFrozenRows();
     const safeTargetRows = Math.max(requiredRows, frozenRows + 1);
 
     if (currentRows < safeTargetRows) {
       targetSheet.insertRowsAfter(currentRows, safeTargetRows - currentRows);
-    } else if (currentRows > safeTargetRows) {
-      targetSheet.deleteRows(safeTargetRows + 1, currentRows - safeTargetRows);
+    } else if (currentRows > safeTargetRows + 500) {
+      const rowsToDelete = currentRows - safeTargetRows;
+      targetSheet.deleteRows(safeTargetRows + 1, rowsToDelete);
+      log.info(`[BLOAT CONTROL] Pruned ${rowsToDelete} trailing blank rows from ${targetSheetName}.`);
     }
 
-    // 3. CLEAR & WRITE
+    // Safe write: Overwrite contents only after payload is verified
     targetSheet.clearContents();
     const newRange = targetSheet.getRange(1, 1, requiredRows, requiredCols);
     newRange.setValues(sourceData);
 
-    // 4. UPDATE LOCAL NAMED RANGE
+    // Update local named range
     ss.setNamedRange(LOCAL_RANGE_NAME, newRange);
-    log.info(`Named Range '${LOCAL_RANGE_NAME}' updated to ${requiredRows} rows and ${requiredCols} cols.`);
 
-    // 5. FINAL EXACT TRIM
-    const finalMaxRows = targetSheet.getMaxRows();
-    if (finalMaxRows > safeTargetRows) {
-      targetSheet.deleteRows(safeTargetRows + 1, finalMaxRows - safeTargetRows);
-    }
-
-    log.info("ESI_Region: Sync & Named Range Update Complete.");
+    log.info(`ESI_Region: Sync Complete. Active size: ${requiredRows} rows and ${requiredCols} cols.`);
+    return true; // UPDATED: Explicitly return true on complete success
   } catch (e) {
-    log.error("ESI_Region Sync Error: " + e.message);
+    log.error("ESI_Region Sync Error (Data preserved): " + e.message);
+    return false; // UPDATED: Catch unhandled errors and signal failure
   }
+}
+
+function debugSyncCrash() {
+  const sourceId = "1L37sYZPznkNu3EJy554nmaclXQl6DpvERc_N6ans76M";
+  const REMOTE_RANGE_NAME = "MarketResultESI_Region_market_orders";
+
+  Logger.log("1. Attempting to open remote spreadsheet...");
+  const sourceBook = SpreadsheetApp.openById(sourceId);
+
+  Logger.log("2. Successfully opened spreadsheet. Finding named range...");
+  const remoteRange = sourceBook.getRangeByName(REMOTE_RANGE_NAME);
+
+  if (!remoteRange) {
+    Logger.log("FAILED: Named range not found!");
+    return;
+  }
+
+  const numRows = remoteRange.getNumRows();
+  const numCols = remoteRange.getNumColumns();
+  Logger.log(`3. Found range. It is MASSIVE: ${numRows} rows by ${numCols} columns.`);
+
+  Logger.log("4. Attempting to pull data into memory (IF IT DIES, IT DIES HERE)...");
+  const data = remoteRange.getValues();
+
+  Logger.log("5. SUCCESS: Data pulled into memory. Length: " + data.length);
 }
 
 /**
  * Dynamically updates the Named Range for the Market Orders sheet.
+ * OPTIMIZED: Prevents 0-row crashes and eliminates redundant API calls.
  */
 function updateMarketOrdersNamedRange(ss) {
-  if (!ss) ss = SpreadsheetApp.getActiveSpreadsheet();
+  ss = (ss && typeof ss.getSheetByName === 'function') ? ss : SpreadsheetApp.getActiveSpreadsheet();
+
   const sheetName = "Publish_ESI_Region_market_orders";
   const rangeName = "Region_Radar_Table";
 
   const sheet = ss.getSheetByName(sheetName);
   if (!sheet) {
-    Logger.log("Error: Sheet " + sheetName + " not found.");
+    console.error(`Error: Sheet '${sheetName}' not found.`);
     return;
   }
 
-  const lastRow = sheet.getLastRow();
-  const lastCol = 24;
+  // Prevent 0-row crash if the sheet is completely empty
+  const safeLastRow = Math.max(1, sheet.getLastRow());
+  const lastCol = 24; // Column X
 
-  const newRange = sheet.getRange(1, 1, lastRow, lastCol);
-  const existingNamedRange = ss.getNamedRanges().find(nr => nr.getName() === rangeName);
+  const newRange = sheet.getRange(1, 1, safeLastRow, lastCol);
 
-  if (existingNamedRange) {
-    existingNamedRange.setRange(newRange);
-  } else {
-    ss.setNamedRange(rangeName, newRange);
-  }
+  // setNamedRange automatically updates an existing range or creates a new one
+  ss.setNamedRange(rangeName, newRange);
 
-  Logger.log("SUCCESS: " + rangeName + " now covers A1:X" + lastRow);
+  console.log(`SUCCESS: '${rangeName}' now covers A1:X${safeLastRow}`);
 }
-
 
 
 /**
@@ -433,72 +509,123 @@ function deleteTriggersByName(functionName) {
   return deletedCount;
 }
 
-/**
- * Internal reset helper.
- */
-function _resetMarketDataJobState(error) {
-  console.warn(`RESETTING Market Data Job State: ${error ? error.message : 'Manual'}.`);
+function _smartResetMarketDataJobState(error) {
+
 
   const SCRIPT_PROP = PropertiesService.getScriptProperties();
-  const keysToDelete = [
-    'marketDataJobStep', 'marketDataRequestIndex', 'marketDataNextWriteRow',
-    'marketDataFinalizeStep', 'marketDataSetupStep', 'marketDataJobLeaseUntil',
-    'marketDataJobIsActive'
-  ];
+
+  // Split the logging so successes are INFO and errors are ERRORs
+  if (error) {
+    console.error(`RESETTING Market Data Job State: FATAL ERROR - ${error.message}`);
+  } else {
+    console.info(`RESETTING Market Data Job State: Clean Pipeline Completion.`);
+  }
+
+  const executionKeys = ['marketDataJobStep', 'marketDataJobIsActive'];
+  const progressKeys = ['marketDataRequestIndex', 'marketDataNextWriteRow', 'marketDataChunkSize', 'marketDataFinalizeStep', 'marketDataSetupStep'];
 
   try {
-    keysToDelete.forEach(k => SCRIPT_PROP.deleteProperty(k));
-
-    // --- NEW: ARM THE PENALTY BOX ---
     if (error) {
-      // If triggered by an error, enforce a 30-minute cooldown
-      const cooldownDuration = 30 * 60 * 1000;
-      const cooldownUntil = new Date().getTime() + cooldownDuration;
-      SCRIPT_PROP.setProperty('MARKET_COOLDOWN', cooldownUntil.toString());
-      console.warn(`[COOLDOWN] Market Data engine quarantined until ${new Date(cooldownUntil).toLocaleTimeString()}.`);
-    } else {
-      // If it's a manual/clean reset, clear any active cooldowns so we can run immediately
-      SCRIPT_PROP.deleteProperty('MARKET_COOLDOWN');
-    }
+      const errMsg = error.message || error.toString();
+      SCRIPT_PROP.setProperty('MARKET_DATA_LAST_FATAL_ERROR', `${new Date().toLocaleTimeString()} - ${errMsg}`);
 
+      // --- THE SMART SELECTOR ---
+      // Determine action based on the specific error string
+
+      if (errMsg.includes("Zero rows returned") || errMsg.includes("empty crates")) {
+        // FUZ API FAILURE: The data source is dead.
+        // Action: Hard kill. Wipe everything so we don't write corrupted data.
+        console.error("-> Routing: FUZ API FAILURE. Executing Hard Kill.");
+        executionKeys.forEach(k => SCRIPT_PROP.deleteProperty(k));
+        progressKeys.forEach(k => SCRIPT_PROP.deleteProperty(k));
+
+      }
+      else if (errMsg.includes("Transient") || errMsg.includes("timeout") || errMsg.includes("busy")) {
+        // GOOGLE INFRASTRUCTURE FAILURE: Random Sheets lockup or API timeout.
+        // Action: Soft Bounce. Kill the execution lock, but save the progress index so it resumes.
+        console.warn("-> Routing: TRANSIENT GOOGLE ERROR. Executing Soft Bounce (Progress Saved).");
+        executionKeys.forEach(k => SCRIPT_PROP.deleteProperty(k));
+
+      }
+      else if (errMsg.includes("Quota Exhausted") || errMsg.includes("Service invoked too many times")) {
+        // QUOTA DEATH: We are completely out of Google execution time.
+        // Action: System Lockdown. Trigger the global kill switch.
+        console.error("-> Routing: QUOTA DEATH. Engaging Global Lockdown.");
+        SCRIPT_PROP.setProperty('DAILY_QUOTA_EXHAUSTED', 'true');
+        executionKeys.forEach(k => SCRIPT_PROP.deleteProperty(k));
+        progressKeys.forEach(k => SCRIPT_PROP.deleteProperty(k));
+
+      }
+      else {
+        // UNKNOWN ERROR: Unhandled exception. Default to a safe Hard Kill.
+        console.error("-> Routing: UNKNOWN FATAL ERROR. Executing Hard Kill.");
+        executionKeys.forEach(k => SCRIPT_PROP.deleteProperty(k));
+        progressKeys.forEach(k => SCRIPT_PROP.deleteProperty(k));
+      }
+
+    } else {
+      // MANUAL / CLEAN WIPE (Called by Finalizer on success, or manual trigger)
+      const allKeys = [...executionKeys, ...progressKeys, 'MARKET_DATA_LAST_FATAL_ERROR'];
+      allKeys.forEach(k => SCRIPT_PROP.deleteProperty(k));
+    }
   } catch (propError) {
-    console.error(`Error deleting properties: ${propError.message}`);
+    console.error(`Error deleting properties during reset: ${propError.message}`);
   }
 
+  // Always clear the triggers to prevent ghost executions
   deleteTriggersByName('updateMarketDataSheet');
   deleteTriggersByName('finalizeMarketDataUpdate');
-  console.log("Market data job state reset complete.");
+  console.log("Market data job state smart reset complete.");
 }
 
-/**
- * Wraps a function in a ScriptLock tryLock().
- */
-function executeWithTryLock(funcToRun, functionName, timeoutMs = LOCK_TIMEOUT_MS) {
+function executeWithTryLock(funcToRun, functionName, timeoutMs) {
+  const defaultTimeout = (typeof LOCK_TIMEOUT_MS !== 'undefined') ? LOCK_TIMEOUT_MS : 10000;
+  const effectiveTimeout = (typeof timeoutMs === 'number') ? timeoutMs : defaultTimeout;
+  const stateKey = (typeof GLOBAL_STATE_KEY !== 'undefined') ? GLOBAL_STATE_KEY : 'GLOBAL_SYSTEM_STATE';
+
+  if (typeof funcToRun !== 'function') {
+    console.error("executeWithTryLock: Provided target is not a function.");
+    return false;
+  }
+
+  const targetName = functionName || 'UnknownFunction';
   const lock = LockService.getScriptLock();
 
-  if (typeof funcToRun !== 'function') return false;
-  if (!functionName) functionName = 'UnknownFunction';
-
-  if (lock.tryLock(timeoutMs)) {
+  // RE-ENTRANCY CHECK: If this execution already holds the lock, run directly!
+  if (lock.hasLock()) {
+    console.log(`--- Re-entering Execution (Already Locked): ${targetName} ---`);
     try {
-      const systemState = PropertiesService.getScriptProperties().getProperty(GLOBAL_STATE_KEY) || 'RUNNING';
-      if (systemState === 'MAINTENANCE') {
-        console.warn(`Skipping ${functionName}: MAINTENANCE mode.`);
-        return null;
-      }
-      console.log(`--- Starting Execution (TryLock): ${functionName} ---`);
       return funcToRun();
     } catch (e) {
-      console.error(`Unhandled exception in ${functionName}: ${e.message}`);
+      console.error(`Unhandled exception in re-entrant ${targetName}: ${e.message}`);
+      return false;
+    }
+  }
+
+  if (lock.tryLock(effectiveTimeout)) {
+    try {
+      const systemState = PropertiesService.getScriptProperties().getProperty(stateKey) || 'RUNNING';
+      if (systemState === 'MAINTENANCE') {
+        console.warn(`Skipping ${targetName}: System is in MAINTENANCE mode.`);
+        return false;
+      }
+
+      console.log(`--- Starting Execution (TryLock): ${targetName} ---`);
+      return funcToRun();
+    } catch (e) {
+      console.error(`Unhandled exception in ${targetName}: ${e.message}`);
+      return false;
     } finally {
       lock.releaseLock();
-      console.log(`Script Lock released for ${functionName}.`);
+      console.log(`Script Lock released for ${targetName}.`);
     }
   } else {
-    console.warn(`Skipping execution of ${functionName}: Script Lock was busy.`);
-    return null;
+    console.warn(`Skipping execution of ${targetName}: Script Lock was busy.`);
+    return false;
   }
 }
+
+
 
 /**
  * Wraps a function in a ScriptLock waitLock().
@@ -534,9 +661,7 @@ function executeWithWaitLock(funcToRun, functionName, timeoutMs = LOCK_WAIT_TIME
  * Manual Quota and Cooldown Reset Function.
  * Call this when the daily quota resets or you want to clear a failed-job cooldown.
  */
-function resetSystemQuota() {
-  ESI.reset();
-}
+
 
 function masterOrchestrator() {
   const NOW_MS = new Date().getTime();
@@ -547,15 +672,10 @@ function masterOrchestrator() {
   const marketDataStep = SCRIPT_PROP.getProperty('marketDataJobStep');
 
   // --- 2. PROACTIVE QUOTA COMPLIANCE ---
-  if (typeof ESI !== 'undefined' && ESI.isLocked()) {
-    LOG.warn("QUOTA DEAD: masterOrchestrator suspended to save execution time.");
+  const lockStatus = typeof checkNetworkLock === 'function' ? checkNetworkLock() : { locked: false, type: null };
+  if (lockStatus.locked) {
+    (LoggerEx?.error || console.error)(`KICKOFF ABORTED: ${lockStatus.type} limit is active. Run masterNetworkReset() to clear.`);
     return;
-  }
-
-  // --- 3. COOL DOWN CHECK ---
-  const cooldownUntil = parseInt(SCRIPT_PROP.getProperty('MARKET_COOLDOWN') || '0', 10);
-  if (cooldownUntil > NOW_MS) {
-    LOG.warn(`Market Data engine is on cooldown until ${new Date(cooldownUntil).toLocaleTimeString()}.`);
   }
 
   // --- 4. SMART NUDGE GATE: FINALIZER ---
@@ -563,41 +683,34 @@ function masterOrchestrator() {
   if (marketDataStep === 'FINALIZING') {
     const leaseUntil = parseInt(SCRIPT_PROP.getProperty('marketDataJobLeaseUntil') || '0', 10);
 
-    // Added a 10-second grace period to prevent millisecond race conditions
     if (NOW_MS > (leaseUntil + 10000)) {
-      LOG.warn(`Finalizer stalled (Lease expired). Reviving finalizer.`);
+      LOG.warn("Finalizer stalled (Lease expired). Reviving finalizer.");
 
-      // DANGEROUS LINE REMOVED: Do NOT force GLOBAL_SYSTEM_STATE to RUNNING here. 
-      // If the finalizer is just slow, waking the sheet will crash the atomic swap. 
-      // The finalizer has its own try/finally block to handle wake-ups safely.
-
-      // Grant a 5-minute lease so we do not spawn clones on the next tick
       SCRIPT_PROP.setProperty('marketDataJobLeaseUntil', (NOW_MS + 300000).toString());
-      
+
       if (typeof scheduleOneTimeTrigger === 'function') {
-        scheduleOneTimeTrigger("finalizeMarketDataUpdate", 5000);
+        // Pass 'true' to bypass the MAINTENANCE block for finalizer revival
+        scheduleOneTimeTrigger("finalizeMarketDataUpdate", 5000, true);
       }
     } else {
-      LOG.info(`Market Data Active (FINALIZING). Finalizer is leased and running.`);
+      LOG.info("Market Data Active (FINALIZING). Finalizer is leased and running.");
     }
-    return; // Exit so we don't accidentally dispatch anything else
+    return;
   }
 
   // --- 5. MARKET DATA ENGINE DISPATCH ---
   const lastMarketRun = parseInt(SCRIPT_PROP.getProperty('MARKET_DATA_LAST_RUN_TS') || '0', 10);
-  const isMarketOnCooldown = (cooldownUntil > NOW_MS);
   const timeSinceLastRun = NOW_MS - lastMarketRun;
 
   const RUN_INTERVAL_MS = 30 * 60 * 1000; // 30 minutes
 
-  if (!isMarketOnCooldown && timeSinceLastRun > RUN_INTERVAL_MS) {
+  if (timeSinceLastRun > RUN_INTERVAL_MS) {
     const leaseUntil = parseInt(SCRIPT_PROP.getProperty('marketDataJobLeaseUntil') || '0', 10);
     const isJobActive = leaseUntil > NOW_MS;
 
     if (!isJobActive) {
       LOG.info(`DISPATCHING MARKET DATA JOB (30m Cycle).`);
-
-      // Set the lease target BEFORE invoking so concurrent ticks cannot duplicate the run
+      SCRIPT_PROP.setProperty('marketDataJobStep', STATE_FLAGS.NEW_RUN); // Explicitly reset step
       SCRIPT_PROP.setProperty('marketDataJobLeaseUntil', (NOW_MS + 300000).toString());
       if (typeof updateMarketDataSheet === 'function') updateMarketDataSheet(NOW_MS);
       return;
@@ -627,15 +740,15 @@ function masterOrchestrator() {
 
 function UNLOCK_MarketData_Engine() {
   const props = PropertiesService.getScriptProperties();
-  
-  // Wipe the specific cooldown and step trackers
+
+  // Wipe the step trackers so the Orchestrator sees it as idle
   props.deleteProperty('marketDataJobStep');
-  props.deleteProperty('MARKET_DATA_COOLDOWN'); // (Or whatever your cooldown key is named)
-  
+  props.deleteProperty('marketDataJobLeaseUntil');
+
   // Make sure the system isn't stuck in Anesthesia mode
   props.setProperty('GLOBAL_SYSTEM_STATE', 'RUNNING');
-  
-  console.log("Quarantine lifted. System state restored to RUNNING. You are clear to fire.");
+
+  console.log("System state restored to RUNNING. Orchestrator will dispatch on next tick.");
 }
 
 function forceResetMaint() {
@@ -655,138 +768,150 @@ function checkQuotaAndHalt() {
   return false;
 }
 
-/**
- * Unified Tycoon Engine Pipeline (Standalone UI/Math Version)
- * Runs independent of API status to ensure dashboard math is always available.
- */
-function runUnifiedTycoonPipeline(startTime) {
-  const log = LoggerEx.withTag('TYCOON_PIPELINE');
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
+function runUnifiedTycoonPipeline(ss, startTime) {
+  const log = typeof LoggerEx !== 'undefined' ? LoggerEx.withTag('TYCOON_PIPELINE') : console;
+  ss = (ss && typeof ss.getSheetByName === 'function') ? ss : SpreadsheetApp.getActiveSpreadsheet();
   const executionStart = startTime || Date.now();
-  const FIVE_MINUTES_MS = 300000;
 
-  log.info('--- Starting Unified Tycoon Calculation Pass (Local Math) ---');
+  log.info('--- Starting Full Unified Tycoon Pipeline (Steps 1-6) ---');
 
-  syncCorpBlueprintsV12
+  try { log.info('Step 1/6: Projected Cost Table...'); generateProjectedCostTable(ss); }
+  catch (e) { log.error('Step 1 Failed.', e); return false; }
 
-    try {
-    log.info('Step 0: Update Contracts');
-    syncCorpBlueprintsV12(ss);
-  } catch (e) {
-    log.error('Step 0 Failed.', e);
-    return;
-  }
+  try { log.info('Step 2/6: Full BOM Data Calculation...'); generateFullBOMData(ss); }
+  catch (e) { log.error('Step 2 Failed.', e); return false; }
 
-  // Step 1: Projected Costs (Math)
-  try {
-    log.info('Step 1/3: Projected Cost Table...');
-    generateProjectedCostTable(ss);
-  } catch (e) {
-    log.error('Step 1 Failed.', e);
-    return;
-  }
+  try { log.info('Step 3/6: Reprocessed Value Table...'); generateReprocessedValueTable(ss); }
+  catch (e) { log.error('Step 3 Failed.', e); return false; }
 
-  // Step 2: Full BOM (Auto-Expansion Logic)
-  try {
-    log.info('Step 2/3: Full BOM Data Calculation...');
-    generateFullBOMData(ss);
-  } catch (e) {
-    log.error('Step 2 Failed.', e);
-    return;
-  }
+  try { log.info('Step 4/6: Pending Reprocessing Yield...'); generatePendingReprocessingYield(ss); }
+  catch (e) { log.error('Step 4 Failed.', e); return false; }
 
-  // Step 3: Scrap & Reprocessing
-  try {
-    log.info('Step 3/3: Reprocessed Value Table...');
-    generateReprocessedValueTable(ss);
-  } catch (e) {
-    log.error('Step 3 Failed.', e);
-  }
+  try { log.info('Step 5/6: Calculating Consumption Velocity...'); calculateConsumptionVelocity(ss); }
+  catch (e) { log.error('Step 5 Failed.', e); return false; }
+
+  try { log.info('Step 6/6: Consolidated Requirements & Runway...'); generateConsolidatedRequirements(ss); }
+  catch (e) { log.error('Step 6 Failed.', e); return false; }
 
   const totalTimeSec = ((Date.now() - executionStart) / 1000).toFixed(1);
-  log.info(`--- Pipeline Complete. Total Execution Time: ${totalTimeSec}s ---`);
+  log.info(`--- Pipeline Fully Complete. Total Execution Time: ${totalTimeSec}s ---`);
+  return true;
+}
+
+function trigger_runUnifiedTycoonPipeline() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const log = typeof LoggerEx !== 'undefined' ? LoggerEx.withTag('TRIGGER') : console;
+
+  ss.toast("Attempting to secure lock...", "Tycoon Pipeline", 3);
+  const startTime = Date.now();
+
+  const success = executeWithTryLock(() => {
+    try {
+      ss.toast("Lock secured. Pipeline running...", "Tycoon Pipeline", 5);
+      log.info("Manual trigger: runUnifiedTycoonPipeline started.");
+
+      const pipelineResult = runUnifiedTycoonPipeline(ss, startTime);
+      if (!pipelineResult) {
+        log.error("runUnifiedTycoonPipeline returned false.");
+        return false;
+      }
+
+      PropertiesService.getScriptProperties().setProperty('LAST_RUN_runUnifiedTycoonPipeline', startTime.toString());
+
+      log.info("Manual trigger: runUnifiedTycoonPipeline completed.");
+      ss.toast("Execution completed successfully.", "Tycoon Pipeline", 5);
+      return true;
+    } catch (e) {
+      log.error("Manual Tycoon Pipeline failed: " + e.message);
+      ss.toast("Pipeline encountered an error. Check logs.", "Tycoon Pipeline", 8);
+      return false;
+    }
+  }, 'trigger_runUnifiedTycoonPipeline', 240000);
+
+  if (success === false) {
+    ss.toast("System is currently busy or in Maintenance mode. Try again in a moment.", "Pipeline Blocked", 8);
+  }
 }
 
 function runMaintenanceJobs(explicitNowMs) {
   const SCRIPT_PROP = PropertiesService.getScriptProperties();
+  const NOW_MS = explicitNowMs || new Date().getTime();
+  const MAX_BUDGET_MS = 240000; // 4-minute safety ceiling (SOFT_LIMIT_MS)
+  let jobsExecuted = 0;
 
-  // FIX 1: Hardcoded the string to prevent ReferenceError
+  // --- COLLISION GUARD: Yield ONLY if Market Data Engine is actively running ---
+  const marketStep = SCRIPT_PROP.getProperty('marketDataJobStep');
+  if (marketStep && marketStep !== 'IDLE') {
+    console.log(`[Maintenance] Market Data Engine active (${marketStep}). Yielding maintenance cycle.`);
+    return;
+  }
+
   if (SCRIPT_PROP.getProperty('AssetCache_JobStatus') === 'FINALIZING') {
     console.log("[Maintenance] Asset finalization pending. Forcing execution immediately.");
     if (typeof finalizeAssetCacheJob === 'function') finalizeAssetCacheJob();
     return;
   }
 
-  const NOW_MS = explicitNowMs || new Date().getTime();
-  const STANDARD_INTERVAL = 3600000; // 60m default
-
-  const JOB_QUEUE = [
-    { name: 'cacheAllCorporateAssetsTrigger', interval: STANDARD_INTERVAL },
-    { name: 'TransactionsAndJournalSync', interval: STANDARD_INTERVAL },
-    { name: 'runIndustryLedgerPhase', interval: STANDARD_INTERVAL },
-    { name: 'runLootDeltaPhase', interval: STANDARD_INTERVAL },
-    { name: 'runUnifiedTycoonPipeline', interval: STANDARD_INTERVAL },
-    { name: 'runDowntimeMaintenance', interval: 86400000 }
-  ];
+  const d = new Date(NOW_MS);
+  if (d.getUTCHours() === 11 && d.getUTCMinutes() < 16) {
+    console.log("[Maintenance] EVE Downtime active. Pausing cycle.");
+    return;
+  }
 
   const QUEUE_INDEX_KEY = 'MAINTENANCE_QUEUE_INDEX';
   let currentIndex = parseInt(SCRIPT_PROP.getProperty(QUEUE_INDEX_KEY) || '0', 10);
   if (currentIndex >= JOB_QUEUE.length) currentIndex = 0;
 
-  // FIX 2: A safe global dispatcher mapping to avoid 'this' context breakdowns
-  const dispatcher = {
-    'cacheAllCorporateAssetsTrigger': () => cacheAllCorporateAssetsTrigger(),
-    'TransactionsAndJournalSync': () => TransactionsAndJournalSync(),
-    'runIndustryLedgerPhase': () => runIndustryLedgerPhase(),
-    'runLootDeltaPhase': () => runLootDeltaPhase(),
-    'runUnifiedTycoonPipeline': () => runUnifiedTycoonPipeline(),
-    'runDowntimeMaintenance': () => runDowntimeMaintenance()
-  };
-
   let iterations = 0;
   while (iterations < JOB_QUEUE.length) {
+    // --- BUDGET CHECK (Manual Elapsed Time) ---
+    const elapsedMs = Date.now() - NOW_MS;
+    const maxBudgetMs = 240000; // 4 minutes
+
+    if (elapsedMs > maxBudgetMs) {
+      console.log(`[Maintenance] Time budget reached (${Math.round(elapsedMs / 1000)}s elapsed). Yielding remaining queue.`);
+      return;
+    }
+
     const job = JOB_QUEUE[currentIndex];
     const lastRunKey = 'LAST_RUN_' + job.name;
     const lastRunTs = parseInt(SCRIPT_PROP.getProperty(lastRunKey) || '0', 10);
     const isDue = (NOW_MS - lastRunTs) >= job.interval;
 
-    if (job.lease) {
-      const leaseKey = job.name + '_LEASE';
-      const activeLease = parseInt(SCRIPT_PROP.getProperty(leaseKey) || '0', 10);
-
-      if (isDue) {
-        SCRIPT_PROP.deleteProperty(leaseKey);
-      } else if (activeLease > NOW_MS) {
-        currentIndex = (currentIndex + 1) % JOB_QUEUE.length;
-        iterations++;
-        continue;
-      }
-    }
-
     if (isDue) {
-      console.log(`[Maintenance] Dispatching: ${job.name}`);
-
-      if (job.lease) {
-        const leaseKey = job.name + '_LEASE';
-        SCRIPT_PROP.setProperty(leaseKey, (NOW_MS + job.lease).toString());
-      }
+      console.log(`[Maintenance] Dispatching: ${job.name} (Jobs run this tick: ${jobsExecuted})`);
 
       try {
-        const fn = dispatcher[job.name]; // Uses the safe dispatcher
+        const fn = (typeof globalThis !== 'undefined' ? globalThis[job.name] : this[job.name]);
 
-        if (fn) {
-          fn();
+        if (typeof fn === 'function') {
+          const ss = SpreadsheetApp.getActiveSpreadsheet();
+          const result = fn(ss, NOW_MS);
+
+          if (result === false) {
+            console.warn(`[Maintenance] ${job.name} reported a soft failure. Pausing multi-job run.`);
+            return;
+          }
+
           SCRIPT_PROP.setProperty(lastRunKey, NOW_MS.toString());
-          SCRIPT_PROP.setProperty(QUEUE_INDEX_KEY, ((currentIndex + 1) % JOB_QUEUE.length).toString());
+          jobsExecuted++;
+
+          currentIndex = (currentIndex + 1) % JOB_QUEUE.length;
+          SCRIPT_PROP.setProperty(QUEUE_INDEX_KEY, currentIndex.toString());
+
           console.log(`[Maintenance] ${job.name} completed successfully.`);
-          return; // One success = exit. Safe.
-        } else {
-          console.error(`[Maintenance] Critical: Function ${job.name} not found in dispatcher.`);
+
+          // THE FIX: Break loop early if a massive pipeline finished
+          if (job.heavyweight) {
+            console.log(`[Maintenance] Heavyweight job '${job.name}' completed. Halting cycle early to clear memory.`);
+            break;
+          }
+
+          iterations++;
+          continue;
         }
       } catch (e) {
         console.error(`[Maintenance] Critical Failure in ${job.name}: ${e.message}`);
-        // FIX 3: Force the Orchestrator to stop if an inner function throws an error.
-        // This prevents the loop from advancing and causing a massive cascading timeout.
         return;
       }
     }
@@ -794,16 +919,16 @@ function runMaintenanceJobs(explicitNowMs) {
     currentIndex = (currentIndex + 1) % JOB_QUEUE.length;
     iterations++;
   }
-  console.log("Maintenance Cycle: All jobs are currently within their interval windows.");
+
+  console.log(`Maintenance Cycle Complete. Executed ${jobsExecuted} job(s) this tick.`);
 }
 
 /**
  * Market Data Worker (Nitro Edition - HYBRID)
  * Phase 1: Surgical Pause (Prevent creation crash)
- * Phase 2: Live Write (No pause, allows dashboard use)
+ * Phase 2: Live Write (Slice-from-Index, Stream Flattening)
  */
 function updateMarketDataSheet(statTime) {
-  // Explicitly declare START_TIME as a constant within this function's scope
   const trueStart = new Date().getTime();
   const START_TIME = (typeof statTime === 'number') ? statTime : trueStart;
 
@@ -812,7 +937,6 @@ function updateMarketDataSheet(statTime) {
     return;
   }
 
-  // --- THE BOUNCER: STRICT SCRIPT LOCK ---
   const scriptLock = LockService.getScriptLock();
   if (!scriptLock.tryLock(1000)) {
     console.warn("ABORT: updateMarketDataSheet is already running. Bouncing overlapping trigger.");
@@ -820,7 +944,6 @@ function updateMarketDataSheet(statTime) {
   }
 
   try {
-    // 2. STAMP THE LOGICAL START TIME IMMEDIATELY
     const SCRIPT_PROP = PropertiesService.getScriptProperties();
     const PROP_KEY_STEP = 'marketDataJobStep';
     const PROP_KEY_WRITE_INDEX = 'marketDataNextWriteRow';
@@ -830,30 +953,32 @@ function updateMarketDataSheet(statTime) {
 
     SCRIPT_PROP.setProperty(PROP_KEY_MARKET_LAST_RUN, START_TIME.toString());
 
-    const COLUMN_COUNT = 9;
     const START_ROW = 2;
     const DATA_SHEET_HEADERS = ["cacheKey", "type_id", "location_type", "location_id", "sell_min", "buy_max", "sell_volume", "buy_volume", "last_updated"];
 
     var ss_anchor = SpreadsheetApp.getActiveSpreadsheet();
-
-    // 3. CHECK STEP FIRST BEFORE LOADING 20k ROWS
     let currentStep = SCRIPT_PROP.getProperty(PROP_KEY_STEP) || STATE_FLAGS.NEW_RUN;
 
-    // --- Phase 1: NEW_RUN (SURGICAL PAUSE) ---
+    // --- Phase 1: NEW_RUN (SURGICAL PAUSE & PREP) ---
     if (currentStep === STATE_FLAGS.NEW_RUN) {
       console.log(`State: ${STATE_FLAGS.NEW_RUN}.`);
 
-      console.time("Timer_ControlTable");
-      const masterRequests = getMasterBatchFromControlTable(ss_anchor);
-      console.timeEnd("Timer_ControlTable");
-
-      if (!masterRequests || masterRequests.length === 0) {
-        _resetMarketDataJobState(new Error("Control Table empty"));
+      let masterRequests;
+      try {
+        masterRequests = getMasterBatchFromControlTable(ss_anchor);
+      } catch (readErr) {
+        console.warn(`[Worker] Transient Google API read timeout in Phase 1: ${readErr.message}. Rescheduling 30s.`);
+        scheduleOneTimeTrigger('updateMarketDataSheet', 30000);
         return;
       }
 
-      console.time("Timer_SheetPrep");
-      const setupResult = guardedSheetTransaction(() => {
+      if (!masterRequests || masterRequests.length === 0) {
+        _smartResetMarketDataJobState(new Error("Control Table empty"), true);
+        return;
+      }
+
+      // Direct execution to eliminate nested lock collision with outer scriptLock
+      try {
         const result = prepareTempSheet(ss_anchor, tempSheetName, DATA_SHEET_HEADERS);
         if (!result.success) {
           throw new Error(result.error || "Unknown Prep Failure");
@@ -861,44 +986,66 @@ function updateMarketDataSheet(statTime) {
         if (result.state) {
           result.state.hideSheet();
         }
-        return true;
-      }, 60000);
-      console.timeEnd("Timer_SheetPrep");
-
-      if (!setupResult.success) {
-        console.warn(`[Worker] Sheet prep failed: ${setupResult.error}`);
-        // FIXED: Using the correctly declared RETRY_DELAY_MS
-        scheduleOneTimeTrigger('updateMarketDataSheet', RETRY_DELAY_MS); 
+      } catch (prepErr) {
+        console.warn(`[Worker] Sheet prep failed: ${prepErr.message}`);
+        scheduleOneTimeTrigger('updateMarketDataSheet', RETRY_DELAY_MS);
         return;
       }
 
       SCRIPT_PROP.setProperty(PROP_KEY_WRITE_INDEX, '0');
       SCRIPT_PROP.deleteProperty(PROP_KEY_CHUNK_SIZE);
-      currentStep = 'PROCESSING';
       SCRIPT_PROP.setProperty(PROP_KEY_STEP, 'PROCESSING');
 
       scheduleOneTimeTrigger('updateMarketDataSheet', 1000);
       return;
     }
 
-    // --- Phase 2: WRITE (Nitro Mode - LIVE/UNPAUSED) ---
+    // --- Phase 2: WRITE (Slice-From-Index & Stream-Flattening) ---
     if (currentStep === 'PROCESSING' || currentStep === 'WRITE') {
 
-      // FETCH EXACTLY ONCE HERE
-      const masterRequests_stable = getMasterBatchFromControlTable(ss_anchor);
+      let masterRequests_stable;
+      try {
+        masterRequests_stable = getMasterBatchFromControlTable(ss_anchor);
+      } catch (readErr) {
+        console.warn(`[Worker] Transient Google API read timeout in Phase 2: ${readErr.message}. Rescheduling 30s.`);
+        scheduleOneTimeTrigger('updateMarketDataSheet', 30000);
+        return;
+      }
+
       if (!masterRequests_stable || masterRequests_stable.length === 0) {
-        _resetMarketDataJobState(new Error("Control Table empty during processing"));
+        _smartResetMarketDataJobState(new Error("Control Table empty during processing"), true);
+        return;
+      }
+
+      // 1. GET THE RESUME INDEX
+      const RESUME_INDEX = parseInt(SCRIPT_PROP.getProperty(PROP_KEY_WRITE_INDEX) || '0');
+
+      // 2. SLICE THE FETCH
+      const pendingRequests = masterRequests_stable.slice(RESUME_INDEX);
+
+      if (pendingRequests.length === 0) {
+        console.warn("Worker woke up but no pending requests left. Finalizing.");
+        SCRIPT_PROP.setProperty(PROP_KEY_STEP, STATE_FLAGS.FINALIZING);
+        scheduleOneTimeTrigger('finalizeMarketDataUpdate', 1000, true);
         return;
       }
 
       let allRowsToWrite = [];
 
       try {
-        const marketDataCrates = fuzAPI.getDataForRequests(masterRequests_stable);
+        console.log(`Fetching market data for remaining ${pendingRequests.length} requests (Resume Index: ${RESUME_INDEX})...`);
+        const marketDataCrates = fuzAPI.getDataForRequests(pendingRequests);
         const currentTimeStamp = new Date();
-        marketDataCrates.forEach(crate => {
+
+        if (!marketDataCrates || marketDataCrates.length === 0) {
+          throw new Error("Fuz API returned empty crates.");
+        }
+
+        for (let i = 0; i < marketDataCrates.length; i++) {
+          const crate = marketDataCrates[i];
           if (crate && crate.fuzObjects) {
-            crate.fuzObjects.forEach(item => {
+            for (let j = 0; j < crate.fuzObjects.length; j++) {
+              const item = crate.fuzObjects[j];
               if (item && item.type_id != null) {
                 allRowsToWrite.push([
                   "", item.type_id,
@@ -908,23 +1055,27 @@ function updateMarketDataSheet(statTime) {
                   currentTimeStamp
                 ]);
               }
-            });
+            }
           }
-        });
+        }
+
+        marketDataCrates.length = 0; // Immediate purge
 
         if (allRowsToWrite.length === 0) {
           console.error("Worker: allRowsToWrite is empty! Aborting write to prevent data wipe.");
-          _resetMarketDataJobState(new Error("Zero rows returned from API - Aborted Write"));
+          _smartResetMarketDataJobState(new Error("Zero rows returned from API - Aborted Write"));
           return;
         }
       } catch (e) {
-        scheduleOneTimeTrigger('updateMarketDataSheet', RESCHEDULE_DELAY_MS * 2);
+        console.error("Worker caught fatal fetch error: " + e.message);
+        _smartResetMarketDataJobState(e);
         return;
       }
 
       let writeState = {
         logInfo: console.log, logError: console.error, logWarn: console.warn,
-        nextBatchIndex: parseInt(SCRIPT_PROP.getProperty(PROP_KEY_WRITE_INDEX) || '0'),
+        // 3. TELL WRITER TO START FROM 0 OF OUR NEW SLICED ARRAY
+        nextBatchIndex: 0,
         ss: ss_anchor,
         metrics: { startTime: START_TIME },
         config: {
@@ -935,45 +1086,43 @@ function updateMarketDataSheet(statTime) {
         }
       };
 
-      const writeResult = writeDataToSheet(tempSheetName, allRowsToWrite, START_ROW, 1, writeState);
+      // 4. OFFSET THE SHEET START ROW DYNAMICALLY
+      const DYNAMIC_START_ROW = START_ROW + RESUME_INDEX;
+
+      const writeResult = writeDataToSheet(tempSheetName, allRowsToWrite, DYNAMIC_START_ROW, 1, writeState);
+
+      // Explicit memory purge
+      allRowsToWrite = null;
 
       if (writeResult.success) {
         console.log("Write SUCCESS. Transitioning to FINALIZING.");
         SCRIPT_PROP.setProperty(PROP_KEY_STEP, STATE_FLAGS.FINALIZING);
-        
-        // THE FIX: Grant a fresh 5-minute lease so the Orchestrator knows 
-        // the Finalizer is expected and doesn't spawn a ghost trigger.
+
         const NOW_MS = new Date().getTime();
         SCRIPT_PROP.setProperty(PROP_KEY_LEASE, (NOW_MS + 300000).toString());
-        
+
         SCRIPT_PROP.deleteProperty(PROP_KEY_CHUNK_SIZE);
         SCRIPT_PROP.deleteProperty(PROP_KEY_WRITE_INDEX);
-        scheduleOneTimeTrigger('finalizeMarketDataUpdate', RESCHEDULE_DELAY_MS);
-      }
-      else if (writeResult.bailout_reason === "PREDICTIVE_BAILOUT" || (writeResult.error && writeResult.error.includes("timed out"))) {
-        const reason = writeResult.error ? writeResult.error : "Predictive Bailout";
-        console.warn(`Write phase interrupted. Reason: ${reason}. Rescheduling.`);
-
-        const nextIndex = writeResult.state.nextBatchIndex.toString();
-        let nextChunkSize = writeResult.state.config.currentChunkSize;
-
-        if (writeResult.error) {
-          nextChunkSize = Math.max(100, Math.floor(nextChunkSize / 2));
-        }
-
-        SCRIPT_PROP.setProperty(PROP_KEY_WRITE_INDEX, nextIndex);
-        SCRIPT_PROP.setProperty(PROP_KEY_CHUNK_SIZE, nextChunkSize.toString());
-        Utilities.sleep(1000);
-        scheduleOneTimeTrigger('updateMarketDataSheet', 30000);
+        scheduleOneTimeTrigger('finalizeMarketDataUpdate', RESCHEDULE_DELAY_MS, true);
       }
       else {
-        if (writeResult.error && (writeResult.error.includes("Lock Failed") || writeResult.error.includes("Lock timeout"))) {
-          console.warn("Lock Conflict detected. Pausing for Sheet to breathe. DO NOT RESET.");
-          const nextIndex = (writeResult.state.nextBatchIndex || 0).toString();
-          SCRIPT_PROP.setProperty(PROP_KEY_WRITE_INDEX, nextIndex);
+        const relativeNextIndex = writeResult.state?.nextBatchIndex;
+
+        if (relativeNextIndex != null) {
+          // 5. ADD THE OFFSET BACK WHEN SAVING PROGRESS
+          const absoluteNextIndex = RESUME_INDEX + relativeNextIndex;
+          console.warn(`Write paused. Next absolute resume index: ${absoluteNextIndex}. Saving state...`);
+
+          SCRIPT_PROP.setProperty(PROP_KEY_WRITE_INDEX, absoluteNextIndex.toString());
+
+          if (writeResult.state?.config?.currentChunkSize) {
+            SCRIPT_PROP.setProperty(PROP_KEY_CHUNK_SIZE, writeResult.state.config.currentChunkSize.toString());
+          }
+
+          Utilities.sleep(1000);
           scheduleOneTimeTrigger('updateMarketDataSheet', 30000);
         } else {
-          _resetMarketDataJobState(new Error(`Write Failure: ${writeResult.error}`));
+          _smartResetMarketDataJobState(new Error(`Write Failure: ${writeResult.error || 'Unknown'}`));
         }
       }
     }
@@ -982,93 +1131,93 @@ function updateMarketDataSheet(statTime) {
   }
 }
 
+
 function finalizeMarketDataUpdate(ss) {
   if (!ss || typeof ss.getSheetByName !== 'function') {
     ss = SpreadsheetApp.getActiveSpreadsheet();
   }
 
   const SCRIPT_PROP = PropertiesService.getScriptProperties();
-  const PROP_KEY_STEP = 'marketDataJobStep';
-  const finalSheetName = 'Market_Data_Raw';
-  const tempSheetName = 'Market_Data_Temp';
-  
-  // FIXED: Restored column width protection (A through I) to prevent auto-width landmines
-  const repairMap = { 'NR_MARKET_DATA': 'A1:I' }; 
 
-  if (SCRIPT_PROP.getProperty(PROP_KEY_STEP) !== 'FINALIZING') {
-    _resetMarketDataJobState(new Error("Wrong state."));
+  if (SCRIPT_PROP.getProperty('marketDataJobStep') !== 'FINALIZING') {
+    console.warn("Aborting: Not in FINALIZING state. (Likely a stray trigger).");
     return;
   }
 
   let needsWakeUp = false;
-
   try {
-    // === 1. THE LEAN ATOMIC SWAP (LOCAL ONLY) ===
-    const transactionResult = guardedSheetTransaction(() => {
-      SCRIPT_PROP.setProperty('GLOBAL_SYSTEM_STATE', 'MAINTENANCE');
-      
-      // The Finalizer administers the anesthesia ONCE for the entire process
-      needsWakeUp = pauseSheet(ss); 
 
-      try {
-        // holdAnesthesia = TRUE, requireLock = FALSE
-        // This stops the nested deadlock from occurring while guardedSheetTransaction holds the master lock.
-        const swapRes = atomicSwapAndFlush(ss, finalSheetName, tempSheetName, repairMap, true, false);
-        
-        if (!swapRes || !swapRes.success) {
-          return { success: false, errorMessage: swapRes ? swapRes.errorMessage : "Atomic swap failed." };
-        }
 
-        console.log("[Finalizer] Local atomic swap successful.");
-        return { success: true };
+    const txn = guardedSheetTransaction(() => {
+      needsWakeUp = pauseSheet(ss);
+      return atomicSwapAndFlush(ss, 'Market_Data_Raw', 'Market_Data_Temp', { 'NR_MARKET_DATA': 'A1:I' }, true, false);
+    }, 30000);
 
-      } catch (syncError) {
-        console.error("[Finalizer] Critical Failure during swap: " + syncError.message);
-        return { success: false, errorMessage: syncError.message };
+    if (txn?.success && txn?.state?.success) {
+      SCRIPT_PROP.setProperty('MARKET_DATA_LAST_RUN_TS', Date.now().toString());
+
+      // Explicitly lock the Orchestrator out for the next 30 minutes
+      const cooldownLease = Date.now() + (30 * 60 * 1000);
+      SCRIPT_PROP.setProperty('marketDataJobLeaseUntil', cooldownLease.toString());
+
+      _smartResetMarketDataJobState(null);
+      scheduleOneTimeTrigger('runDeferredMarketSyncs', 60000, true);
+    } else {
+      const err = txn?.error || txn?.errorMessage || txn?.state?.errorMessage || 'Unknown Error';
+      if (err.includes("Lock Conflict") || err.includes("busy")) {
+        scheduleOneTimeTrigger('finalizeMarketDataUpdate', 15000, true);
+      } else {
+        _smartResetMarketDataJobState(new Error("Swap failed: " + err), true);
       }
-    }, 30000); // Shorter timeout: Lock releases the moment the internal grid swap is done
-
+    }
+  } catch (e) {
+    console.error("Fatal error in finalizeMarketDataUpdate: " + e.message);
+    _smartResetMarketDataJobState(e);
+  } finally {
+    // GUARANTEE system state is always restored to RUNNING
     SCRIPT_PROP.setProperty('GLOBAL_SYSTEM_STATE', 'RUNNING');
 
-    // === 2. EVALUATE RESULT & RUN EXTERNAL SYNCS (Still under Anesthesia!) ===
-    const success = (transactionResult && transactionResult.success && transactionResult.state && transactionResult.state.success);
-
-    if (success) {
-      SCRIPT_PROP.setProperty(PROP_KEY_STEP, 'EXTERNAL_SYNC');
-      SCRIPT_PROP.setProperty('MARKET_DATA_LAST_RUN_TS', new Date().getTime().toString());
-      _resetMarketDataJobState(null); // Clears job state and lifts cooldowns
-      console.log("SUCCESS: Market data successfully swapped and committed.");
-
-      // Run external syncs safely now that the core data is locked in
-      // CALCULATIONS ARE STILL FROZEN, completely preventing SheetService timeouts
-      try {
-        console.log("[Post-Finalize] Running external price and region syncs under Anesthesia...");
-        fetchFilteredPricesSync(ss);
-        syncESIRegionData(ss);
-        updateMarketOrdersNamedRange(ss);
-        console.log("[Post-Finalize] All external syncs completed successfully.");
-      } catch (externalErr) {
-        console.warn("[Post-Finalize] External sync warning (Market data is safe): " + externalErr.message);
-      }
-
-    } else {
-      const errorMsg = transactionResult ? (transactionResult.error || transactionResult.errorMessage || (transactionResult.state && transactionResult.state.errorMessage)) : 'Unknown Error';
-      console.warn("[Finalizer] Failed: " + errorMsg);
-      _resetMarketDataJobState(new Error("Finalization transaction failed: " + errorMsg));
-    }
-
-  } finally {
-    // === 3. WAKE UP THE SHEET ===
-    // This finally block guarantees the sheet wakes up exactly ONCE at the very end,
-    // even if the external syncs crash or throw an error.
     if (needsWakeUp) {
-      try {
-        wakeUpSheet(ss);
-        console.log("Anesthesia: System state restored to RUNNING and calculations resumed.");
-      } catch (wakeError) {
-        console.warn("[Finalizer] Sheet wake-up warning: " + wakeError.message);
-      }
+      try { wakeUpSheet(ss); } catch (e) { }
     }
+  }
+}
+
+function runDeferredMarketSyncs(ss) {
+  if (!ss || typeof ss.getSheetByName !== 'function') {
+    ss = SpreadsheetApp.getActiveSpreadsheet();
+  }
+
+  const log = typeof LoggerEx !== 'undefined' ? LoggerEx.withTag('DEFERRED_SYNC') : console;
+
+  const success = executeWithTryLock(() => {
+    try {
+      log.info("Running deferred external market syncs...");
+      fetchFilteredPricesSync(ss);
+      updateMarketOrdersNamedRange(ss);
+
+      try {
+        const regionStatus = syncESIRegionData(ss);
+        if (regionStatus === false) {
+          throw new Error("Region data sync aborted internally.");
+        }
+      } catch (e) {
+        log.error("ESI_Region Sync Error (Data preserved): " + e.message);
+        throw e; // Bubble it up so caller knows it failed
+      }
+
+      log.info("Deferred market syncs completed successfully.");
+      return true;
+    } catch (e) {
+      log.error("Deferred market sync error: " + e.message);
+      return false;
+    }
+  }, 'runDeferredMarketSyncs', 30000);
+
+  // Handle both lock contention AND internal function failure (success === false)
+  if (success === false) {
+    log.warn("Deferred syncs failed or lock was busy. Rescheduling retry in 15s...");
+    scheduleOneTimeTrigger('runDeferredMarketSyncs', 15000, true);
   }
 }
 

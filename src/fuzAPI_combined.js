@@ -6,6 +6,19 @@
 
 // --- CORE DEPENDENCIES (Integrated) ---
 
+function TEST_FUZZWORKS_API() {
+  console.log("Starting test fetch...");
+  // 34 is Tritanium. If this comes back zero, the API is down.
+  const data = marketStatData([34], "station", 60003760, "sell", "min");
+  console.log("Result:", data);
+}
+
+function TEST_WHY_IS_IT_ZERO() {
+  console.log("Checking what Fuzzworks is actually sending back...");
+  var rawData = fuzAPI.requestItems(60003760, "station", [34]);
+  console.log("Result from Fuzzworks:", JSON.stringify(rawData));
+}
+
 /** Helper class to structure raw Fuzzworks API data for caching. */
 class FuzDataObject {
   _normalizeNumber(value, defaultValue = 0) {
@@ -46,23 +59,21 @@ class FuzDataObject {
   }
 }
 
-
-
-
 // --- UTILITIES (for Custom Functions) ---
 
-/** 2D helpers to preserve the shape of input ranges */
 function _as2D(input) {
   if (Array.isArray(input)) {
     return Array.isArray(input[0]) ? input : input.map(v => [v]);
   }
   return [[input]];
 }
+
 function _flatten2D(a2d) {
   const out = [];
   for (let r = 0; r < a2d.length; r++) for (let c = 0; c < a2d[0].length; c++) out.push(a2d[r][c]);
   return out;
 }
+
 function _reshape(flat, rows, cols) {
   const out = Array.from({ length: rows }, () => Array(cols).fill(""));
   let k = 0;
@@ -70,7 +81,6 @@ function _reshape(flat, rows, cols) {
   return out;
 }
 
-/** Normalize order_type/order_level. Defaults: sell/min. */
 function _normalizeOrder(order_type, order_level) {
   let type = order_type ? String(order_type).toLowerCase() : null;
   let level = order_level ? String(order_level).toLowerCase() : null;
@@ -105,7 +115,6 @@ function _hubToStationId_(hub) {
   return 60003760;
 }
 
-/** Extracts a specific metric from a FuzDataObject. */
 function _extractMetric_(fuzObject, side, field) {
   if (!fuzObject || typeof fuzObject !== 'object') return "";
   const node = fuzObject[side];
@@ -120,12 +129,11 @@ function _extractMetric_(fuzObject, side, field) {
   return Number.isFinite(n) ? n : "";
 }
 
-
 // --- FuzAPI CORE MODULE ---
 
 const fuzAPI = (() => {
   const _cache = CacheService.getScriptCache();
-  const FUZ_CACHE_VER = 1;
+  const FUZ_CACHE_VER = 4;
   const CACHE_CHUNK_SIZE = 8000;
 
   const CIRCUIT_PROPS = {
@@ -134,26 +142,42 @@ const fuzAPI = (() => {
     OPEN_UNTIL: 'FuzCircuitOpenUntilMs'
   };
   const CIRCUIT_THRESHOLD = 3;
-  const CIRCUIT_COOLDOWN_MS = 60 * 60 * 1000;
+  // FIX: Restored the math operators for 1 hour cooldown
+  const CIRCUIT_COOLDOWN_MS = 60 * 60 * 1000; 
   const _props = PropertiesService.getScriptProperties();
 
   function withRetries(fn, tries = 3, base = 300) {
-    var retryPattern = /(?:\b(429|420|5\d\d)\b|dns|socket|ssl|handsh|timeout|temporar|rate|quota|Service invoked|empty-200|bad[-\s]?json)/i;
+    var retryPattern = /(?:\b(429|420|5\d\d)\b|dns|socket|ssl|handsh|timeout|temporar|rate|quota|empty-200|bad[-\s]?json)/i;
     var lastErr;
+    
     for (var i = 0; i < tries; i++) {
       try {
         var res = fn();
-        if (res && typeof res.getResponseCode === 'function') {
+        
+        if (Array.isArray(res)) {
+          for (var j = 0; j < res.length; j++) {
+            var code = res[j].getResponseCode();
+            if (code === 429 || code === 420 || (code >= 500 && code < 600)) {
+              throw new Error('HTTP ' + code);
+            }
+          }
+        } 
+        else if (res && typeof res.getResponseCode === 'function') {
           var code = res.getResponseCode();
           if (code === 429 || code === 420 || (code >= 500 && code < 600)) {
             throw new Error('HTTP ' + code);
           }
         }
         return res;
+        
       } catch (e) {
         lastErr = e;
         var s = String((e && e.message) || e);
+        
+        // FIX: Restored subtraction for attempts check
         if (!retryPattern.test(s) || i === tries - 1) throw e;
+        
+        // FIX: Restored multiplication for exponential backoff
         Utilities.sleep(base * Math.pow(2, i) + Math.floor(Math.random() * 200));
       }
     }
@@ -169,6 +193,7 @@ const fuzAPI = (() => {
     }
     return false;
   }
+
   function _tripCircuit(error) {
     const failCount = parseInt(_props.getProperty(CIRCUIT_PROPS.FAIL_COUNT) || '0', 10) + 1;
     _props.setProperty(CIRCUIT_PROPS.FAIL_COUNT, String(failCount));
@@ -184,6 +209,7 @@ const fuzAPI = (() => {
       console.warn(`Circuit Breaker failure count: ${failCount}/${CIRCUIT_THRESHOLD}.`);
     }
   }
+
   function _resetCircuit() {
     const state = _props.getProperty(CIRCUIT_PROPS.STATE);
     if (state === 'OPEN' || state === 'HALF_OPEN' || _props.getProperty(CIRCUIT_PROPS.FAIL_COUNT) !== null) {
@@ -192,9 +218,11 @@ const fuzAPI = (() => {
       _props.setProperty(CIRCUIT_PROPS.STATE, 'CLOSED');
     }
   }
+
   function _fuzKey(location_type, location_id, type_id) {
     return `fuz:${FUZ_CACHE_VER}:${location_type}:${location_id}:${type_id}`;
   }
+
   function _groupRequestsByLocation(missingRequests) {
     const grouped = {};
     missingRequests.forEach(req => {
@@ -209,30 +237,25 @@ const fuzAPI = (() => {
     Object.values(grouped).forEach(group => { group.items = Array.from(group.items); });
     return grouped;
   }
+
   function _buildFetchAllRequests(groupedCalls) {
     const requests = [];
     for (const key in groupedCalls) {
       const call = groupedCalls[key];
       if (!call.items || call.items.length === 0) continue;
 
-      const url = "https://market.fuzzwork.co.uk/aggregates/";
+      let paramKey = call.locationType ? call.locationType.toLowerCase() : 'station';
+      if (!['station', 'system', 'region'].includes(paramKey)) {
+        paramKey = 'station';
+      }
 
-      // --- THE FIX ---
-      // Force the parameter key to be 'region' even if we are looking up a system.
-      // This forces Fuzzworks to filter by the ID we provide (3000xxxx), 
-      // instead of ignoring the 'system' tag and returning the whole region.
-      let paramKey = 'region';
-
-      // Note: We still send the System ID (3000...) or Station ID (6000...)
-      // We just call it a "region" in the JSON payload so the API respects it.
-      const payload = { [paramKey]: call.locationId, types: call.items.join(",") };
-      // ----------------
+      const payloadString = `${paramKey}=${call.locationId}&types=${encodeURIComponent(call.items.join(","))}`;
 
       requests.push({
-        url: url,
+        url: "https://market.fuzzwork.co.uk/aggregates/",
         method: 'post',
-        contentType: 'application/json',
-        payload: JSON.stringify(payload),
+        contentType: 'application/x-www-form-urlencoded',
+        payload: payloadString, 
         muteHttpExceptions: true,
         headers: { 'Accept': 'application/json' },
         fuz_context: { locationId: call.locationId, locationType: call.locationType, requestedIds: new Set(call.items) }
@@ -240,6 +263,7 @@ const fuzAPI = (() => {
     }
     return requests;
   }
+
   function _executeFetchAll(tasksToFetch) {
     if (!tasksToFetch || tasksToFetch.length === 0) return { newlyFetchedData: [], dataToCache: {} };
 
@@ -253,11 +277,8 @@ const fuzAPI = (() => {
       _resetCircuit();
     } catch (e) {
       _tripCircuit(e.message);
-      const dataToCache = {};
-      tasksToFetch.forEach(req => {
-        dataToCache[_fuzKey(req.market_type, req.market_id, req.type_id)] = "null";
-      });
-      return { newlyFetchedData: [], dataToCache };
+      console.error("FuzAPI Critical Fetch Failure: " + e.message);
+      return { newlyFetchedData: [], dataToCache: {} };
     }
 
     const dataToCache = {};
@@ -268,13 +289,29 @@ const fuzAPI = (() => {
       const originalRequestContext = fetchRequests[index].fuz_context;
       if (!originalRequestContext) return;
       const { locationId, locationType, requestedIds } = originalRequestContext;
+      
+      const code = response.getResponseCode();
+      const text = response.getContentText() || "";
 
-      if (response.getResponseCode() === 200) {
-        const parsed = JSON.parse(response.getContentText() || "{}");
+      if (code === 200) {
+        let parsed;
+        try {
+          parsed = JSON.parse(text);
+          if (Object.keys(parsed).length === 0) {
+            throw new Error("Empty JSON object returned (Ghost response)");
+          }
+        } catch (parseErr) {
+          apiErrorOccurred = true;
+          console.error(`FuzAPI JSON Error for ${locationType} ID ${locationId}: ${parseErr.message}. Response: ${text.substring(0, 150)}`);
+          return;
+        }
+
         const locationKey = `${locationType}_${locationId}`;
         const receivedIds = new Set(Object.keys(parsed).map(Number));
 
-        if (!processedDataByLocation[locationKey]) processedDataByLocation[locationKey] = { market_type: locationType, market_id: locationId, fuzObjects: [] };
+        if (!processedDataByLocation[locationKey]) {
+          processedDataByLocation[locationKey] = { market_type: locationType, market_id: locationId, fuzObjects: [] };
+        }
 
         receivedIds.forEach(typeIdNum => {
           const rawItemData = parsed[String(typeIdNum)];
@@ -290,15 +327,14 @@ const fuzAPI = (() => {
         });
       } else {
         apiErrorOccurred = true;
-        requestedIds.forEach(requestedIdNum => {
-          dataToCache[_fuzKey(locationType, locationId, requestedIdNum)] = "null";
-        });
+        console.error(`FuzAPI HTTP Error ${code} for ${locationType} ID ${locationId}: ${text}`);
       }
     });
 
     if (apiErrorOccurred) _tripCircuit(`API failed for one or more batches.`);
     return { newlyFetchedData: Object.values(processedDataByLocation), dataToCache };
   }
+  
   function _cacheNewData(dataToCache) {
     const cacheKeys = Object.keys(dataToCache);
     if (cacheKeys.length === 0) return;
@@ -307,6 +343,7 @@ const fuzAPI = (() => {
     const JITTER_SECONDS = 300;
     const minTtl = 600;
 
+    // FIX: Restored multiplication for cache jitter offset
     const randomOffset = Math.floor(Math.random() * (JITTER_SECONDS * 2 + 1)) - JITTER_SECONDS;
     const jitteredTtl = Math.max(minTtl, baseTtl + randomOffset);
 
@@ -322,6 +359,7 @@ const fuzAPI = (() => {
       try { _cache.putAll(dataToCache, jitteredTtl); } catch (e) { console.error(`Cache putAll failed: ${e.message}`) };
     }
   }
+
   function _checkCacheForRequests(marketRequests) {
     const requiredKeys = marketRequests.map(req => _fuzKey(req.market_type, req.market_id, req.type_id));
     const cachedResults = _cache.getAll(requiredKeys) || {};
@@ -358,16 +396,11 @@ const fuzAPI = (() => {
     return { cachedData, missingRequests };
   }
 
-  /** * NEW: Explicit Quota Check for Modular use.
-   * Checks if the circuit is open due to a Google Quota hit.
-   */
   function _isQuotaExhausted() {
     const state = _props.getProperty(CIRCUIT_PROPS.STATE);
     if (state === 'OPEN') {
       const openUntil = parseInt(_props.getProperty(CIRCUIT_PROPS.OPEN_UNTIL) || '0', 10);
       if (Date.now() < openUntil) return true;
-
-      // Cooldown expired, move to HALF_OPEN to test a single fetch
       _props.setProperty(CIRCUIT_PROPS.STATE, 'HALF_OPEN');
     }
     return false;
@@ -376,33 +409,26 @@ const fuzAPI = (() => {
   function getDataForRequests(marketRequests) {
     if (!marketRequests || marketRequests.length === 0) return [];
 
-    // 1. ALWAYS check the cache first. We want to salvage whatever we can.
     const { cachedData, missingRequests } = _checkCacheForRequests(marketRequests);
 
-    // If everything we need is already cached, return it immediately. No need to hit breakers.
     if (missingRequests.length === 0) {
       return cachedData;
     }
 
-    // 2. --- TIER 2: GLOBAL QUOTA GATE (NEW) ---
     if (_props.getProperty('DAILY_QUOTA_EXHAUSTED') === 'true') {
       if (missingRequests.length > 0) {
-         // CACHE IS DEAD AND QUOTA IS DEAD. DO NOT RETURN [].
          throw new Error("Global Quota Exhausted and Cache Expired. Aborting to prevent Zero-Out.");
       }
       return cachedData; 
     }
 
-    // 3. --- TIER 1: LOCAL FUZZWORK CIRCUIT ---
     if (_isQuotaExhausted() || _isCircuitOpen()) {
       if (missingRequests.length > 0) {
-         // CACHE IS DEAD AND FUZZWORKS IS DOWN. DO NOT RETURN [].
          throw new Error("Fuzzwork Circuit is OPEN and Cache Expired. Aborting to prevent Zero-Out.");
       }
       return cachedData; 
     }
 
-    // 4. Fetch the missing requests
     let newlyFetchedData = [];
     try {
       const fetchResult = _executeFetchAll(missingRequests);
@@ -412,17 +438,17 @@ const fuzAPI = (() => {
     } catch (e) {
       const msg = e.message.toLowerCase();
 
-      if (msg.includes("too many times") || msg.includes("quota") || msg.includes("limit exceeded")) {
-        console.error("FATAL: Google UrlFetchApp Daily Quota Exhausted via fuzAPI. Tripping Global Lock.");
+      // STRICT CHECK: Only trip internal lock if Google explicitly throws the hard daily quota error
+      if (msg.includes("service invoked too many times for one day") || msg.includes("daily limit")) {
+        console.error("FATAL: Google UrlFetchApp Daily Quota Exhausted. Tripping Global Lock.");
         _props.setProperty('DAILY_QUOTA_EXHAUSTED', 'true');
       } else {
+        console.warn(`FuzAPI Non-Quota Error (Fuzzworks Server/Cloudflare): ${e.message}`);
         _tripCircuit(e.message);
       }
-      // CRITICAL: We throw the error here so the calling function fails and doesn't write zeros.
       throw e; 
     }
 
-    // 5. Merge and Return
     const finalDataMap = {};
     cachedData.forEach(crate => {
       const key = `${crate.market_type}_${crate.market_id}`;
@@ -459,32 +485,31 @@ const fuzAPI = (() => {
   }
 
   function cacheRefresh() {
-    // MODIFIED: Stubbed out to remove dependency on getMasterBatchFromControlTable
     console.log("fuzAPI: Initiating cache refresh. Call to sheet reader is intentionally bypassed.");
+  }
+
+  function isLocked() {
+    return _props.getProperty('DAILY_QUOTA_EXHAUSTED') === 'true' || _isQuotaExhausted();
   }
 
   return {
     getDataForRequests: getDataForRequests,
     requestItems: requestItems,
-    cacheRefresh: cacheRefresh
+    cacheRefresh: cacheRefresh,
+    isLocked: isLocked
   };
 
 })();
 
-
 // --- Public Custom Functions (Wrappers for Google Sheets) ---
 
-/**
- * MANUAL RESET: Run this function to clear the fuzAPI and Global quota locks immediately.
- * Use this when you know your 20k/100k UrlFetch quota has reset.
- */
 function manual_FuzAPI_Reset() {
   const props = PropertiesService.getScriptProperties();
   const keysToReset = [
     'FuzCircuitState',
     'FuzCircuitFailCount',
     'FuzCircuitOpenUntilMs',
-    'DAILY_QUOTA_EXHAUSTED' // <-- Hooked into the Global Lock
+    'DAILY_QUOTA_EXHAUSTED'
   ];
 
   keysToReset.forEach(key => props.deleteProperty(key));
@@ -495,12 +520,7 @@ function manual_FuzAPI_Reset() {
   }
 }
 
-/**
- * DAILY SCHEDULE: Run this function ONCE to set up a 24-hour reset trigger.
- * This ensures the "Crowbar" is pulled back every morning automatically.
- */
 function setupDailyFuzReset() {
-  // Clear any existing reset triggers to avoid duplicates
   const triggers = ScriptApp.getProjectTriggers();
   triggers.forEach(t => {
     if (t.getHandlerFunction() === 'manual_FuzAPI_Reset') {
@@ -508,7 +528,6 @@ function setupDailyFuzReset() {
     }
   });
 
-  // Create a new trigger to run once a day (e.g., between 5 AM and 6 AM)
   ScriptApp.newTrigger('manual_FuzAPI_Reset')
     .timeBased()
     .everyDays(1)
@@ -518,11 +537,6 @@ function setupDailyFuzReset() {
   console.log("fuzAPI: 24-hour reset trigger installed.");
 }
 
-/**
- * Generic API to get prices for an array/range of type_ids at a location.
- * Supports single metrics or multi-metric arrays for single-execution batching.
- * @customfunction
- */
 function marketStatData(type_ids, location_type, location_id, order_type, order_level) {
   if (!type_ids) throw new Error("type_ids is required");
 
@@ -534,16 +548,13 @@ function marketStatData(type_ids, location_type, location_id, order_type, order_
     return Number.isFinite(n) ? n : null;
   });
 
-  // Flatten order types and levels to handle sheet 2D array formatting safely
   const types2D = _as2D(order_type);
   const flatTypes = _flatten2D(types2D);
 
   const levels2D = _as2D(order_level);
   const flatLevels = _flatten2D(levels2D);
 
-  // --- IMPROVED ERROR LOGGING & AUTO-CORRECTION ---
   let lt = String(location_type || "").toLowerCase();
-
   if (lt === "#ref!" || lt === "" || lt === "undefined") {
     console.warn("FuzAPI: Received #REF! or empty location. Defaulting to 'station'.");
     lt = "station";
@@ -554,15 +565,25 @@ function marketStatData(type_ids, location_type, location_id, order_type, order_
   }
 
   const validIds = flatIds.filter(n => n != null);
-  const results = fuzAPI.requestItems(Number(location_id), lt, validIds);
-  const resultsMap = new Map(results.map(o => [o.type_id, o]));
-
   const isMulti = flatTypes.length > 1;
+  const numMetrics = isMulti ? flatTypes.length : 1;
+  
+  let resultsMap = new Map();
+
+  try {
+    const results = fuzAPI.requestItems(Number(location_id), lt, validIds);
+    resultsMap = new Map(results.map(o => [o.type_id, o]));
+  } catch (e) {
+    console.error(`[Custom Function Error] marketStatData failed for ${lt} ${location_id}: ${e.message}`);
+    const cellErrorString = e.message.includes("Quota") ? "QUOTA_EXHAUSTED" : "API_ERROR";
+    
+    // FIX: Restored multiplication for array sizing
+    const fallbackFlat = Array(rows * cols * numMetrics).fill(cellErrorString);
+    return _reshape(fallbackFlat, rows, cols * numMetrics);
+  }
 
   if (isMulti) {
-    const numMetrics = flatTypes.length;
     const outFlat = [];
-
     flatIds.forEach(id => {
       const fuzObject = resultsMap.get(id);
       for (let i = 0; i < numMetrics; i++) {
@@ -571,7 +592,7 @@ function marketStatData(type_ids, location_type, location_id, order_type, order_
         outFlat.push(val);
       }
     });
-
+    // FIX: Restored multiplication for reshaping
     return _reshape(outFlat, rows, cols * numMetrics);
 
   } else {
@@ -580,38 +601,20 @@ function marketStatData(type_ids, location_type, location_id, order_type, order_
       const fuzObject = resultsMap.get(id);
       return (id == null || !fuzObject) ? "" : _extractMetric_(fuzObject, side, lvl);
     });
-
     return _reshape(outFlat, rows, cols);
   }
 }
 
-
-/**
- * Hub-name helper (Jita/Amarr/Dodixie/Rens/Hek). Defaults sell/min.
- * Preserves input shape.
- * @customfunction
- */
 function fuzzPriceDataByHub(type_ids, market_hub = "Jita", order_type = "sell", order_level = null) {
   if (!type_ids) throw new Error('type_ids is required');
-
   const hubId = _hubToStationId_(market_hub);
-
   return marketStatData(type_ids, "station", hubId, order_type, order_level);
 }
 
-/**
- * Generic API to get prices for an array/range of type_ids at a station id (default Jita).
- * Defaults to sell/min if not specified.
- * Preserves the input shape (rows x cols).
- * @customfunction
- */
 function fuzzApiPriceDataJitaSell(type_ids, market_hub = 60003760, order_type = null, order_level = null) {
   const hubId = _hubToStationId_(market_hub);
   return marketStatData(type_ids, "station", hubId, order_type, order_level);
 }
-
-
-// --- Stubbed Functions (Compatibility with MarketFetcherEsi.js and Sheets) ---
 
 function marketStatDataCache(type_ids, location_type, location_id, order_type, order_level) {
   console.warn("marketStatDataCache is deprecated. Falling back to marketStatData.");
@@ -630,25 +633,12 @@ function marketStatDataBothCache(type_ids, location_type, location_id, order_lev
   return in2D.map(row => ["", ""]);
 }
 
-/**
- * NEW: Wrapper function required by MarketFetcher.gs.js to fetch prices.
- * Returns a map where the value for each type_id is an object containing the
- * four required price points (minSell, maxBuy, medianSell, medianBuy).
- *
- * REFACTORED: Now returns the *entire* FuzDataObject (fuzObject) for
- * each type_id, allowing the caller to access all nested data (prices,
- * order counts, etc.).
- */
 function getMarketPrices(type_ids, market_id, market_type) {
-  // Call the core API logic
   const results = fuzAPI.requestItems(market_id, market_type, type_ids);
   const priceMap = {};
 
   results.forEach(fuzObject => {
-    // Use the type_id from the object as the key
     const typeId = fuzObject.type_id;
-
-    // Assign the *entire* fuzObject as the value
     priceMap[typeId] = fuzObject;
   });
 

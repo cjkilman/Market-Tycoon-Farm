@@ -12,26 +12,42 @@ const log = (typeof LoggerEx !== 'undefined' ? LoggerEx.withTag('InventoryManage
 
 // --- TRIGGER MANAGEMENT ---
 
-function cacheAllCorporateAssetsTrigger() {
+function UNSTICK_JOB() {
+  PropertiesService.getScriptProperties().deleteProperty('AssetCache_JobStatus');
+  console.log("Job status cleared. The next trigger will start a fresh sync.");
+}
+
+function cacheAllCorporateAssetsTrigger(ss) {
   const log = (typeof LoggerEx !== 'undefined' ? LoggerEx.withTag('ASSET_TRIGGER') : console);
 
   const SCRIPT_PROP = PropertiesService.getScriptProperties();
   const ASSET_JOB_STATUS_KEY = 'AssetCache_JobStatus';
   const status = SCRIPT_PROP.getProperty(ASSET_JOB_STATUS_KEY);
-
-  if (status === 'FINALIZING') {
-    log.info("Trigger: Job is in FINALIZING state. Dispatching finalizer.");
-
-    // Wrapped in ScriptLock. No parentheses. No trailing comma.
-    const finalizerName = 'finalizeAssetCacheJob';
-    executeWithTryLock(finalizeAssetCacheJob, finalizerName);
-
-    return; // Stop here! Do not run the worker.
+  if (!ss || typeof ss.getSheetByName !== 'function') {
+    ss = SpreadsheetApp.getActiveSpreadsheet();
   }
+  try {
+    if (status === 'FINALIZING') {
+      log.info("Trigger: Job is in FINALIZING state. Dispatching finalizer.");
+      const finalizerName = 'finalizeAssetCacheJob';
 
-  // Wrapped in ScriptLock.
-  const workerName = 'cacheAllCorporateAssetsWorker';
-  executeWithTryLock(cacheAllCorporateAssetsWorker, workerName);
+      // Pass the lock's success/failure state up
+      const result = executeWithTryLock(finalizeAssetCacheJob, finalizerName);
+      return result !== false;
+    }
+
+    const workerName = 'cacheAllCorporateAssetsWorker';
+    const result = executeWithTryLock(cacheAllCorporateAssetsWorker, workerName);
+
+    // If the lock was busy, result === false, so we return false to the orchestrator.
+    // If the worker successfully ran, it returns true.
+    return result !== false;
+
+  } catch (e) {
+    log.warn(`Trigger failed to dispatch worker: ${e.message}`);
+    // Return FALSE so the orchestrator immediately retries next tick
+    return false;
+  }
 }
 
 // ------------------------------------------------------------------------
@@ -44,7 +60,7 @@ const ASSET_CHUNK_SIZE_KEY = 'AssetCache_ChunkSize';
 
 // --- TUNED CACHE SETTINGS ---
 // 1 Hour TTL for Assets (Matches ESI Cache exactly)
-const ASSET_CACHE_TTL = 21600;
+const ASSET_CACHE_TTL = 3600;
 
 
 const ASSET_CACHE_HEADERS = ["is_blueprint_copy", "is_singleton", "item_id", "location_flag", "location_id", "location_type", "quantity", "type_id"];
@@ -65,11 +81,6 @@ const PROP_KEY_CHUNK_SIZE = ASSET_CHUNK_SIZE_KEY;
  * Now integrates directly with the standard ESI module wrapper.
  * Dynamically handles pagination by parsing sequential pages until empty.
  */
-/**
- * UPGRADED: Corporate Asset Ingestion Engine
- * Now integrates directly with the standard ESI module wrapper.
- * Dynamically handles pagination by parsing sequential pages until empty.
- */
 function _fetchAssetsConcurrently(authName) {
   const log = (typeof LoggerEx !== 'undefined' ? LoggerEx.withTag('CORP_ASSETS') : console);
   const charData = GESI.getCharacterData ? GESI.getCharacterData(authName) : null;
@@ -84,17 +95,33 @@ function _fetchAssetsConcurrently(authName) {
   const result = ESI.forEndpoint(GESI.getClient(authName), 'corporations_corporation_assets')
     .get({ corporation_id: charData.corporation_id });
 
-  if (result.error) {
-    log.error(`Fetch failed: ${result.error}`);
+  // FIX: If we have data despite a pagination error, keep it instead of wiping inventory to 0
+  if (result.error && (!result.data || result.data.length === 0)) {
+    log.error(`Fetch failed completely: ${result.error}`);
     return [ASSET_CACHE_HEADERS];
+  } else if (result.error) {
+    log.warn(`[CORP_ASSETS] Warning: ${result.error} But recovered ${result.data.length} items. Proceeding with sync.`);
   }
 
-  // Mapping the data
-  const mappedAssets = result.data.map(obj => [
-    obj.is_blueprint_copy, obj.is_singleton, obj.item_id,
-    obj.location_flag, obj.location_id, obj.location_type,
-    obj.quantity, obj.type_id
-  ]);
+  const rawAssets = result.data || [];
+
+  // Mapping the data with proper integer parsing and boolean casting
+  const mappedAssets = rawAssets.map(obj => {
+    // ESI Quirk: Normalize -1 (BPOs) and -2 (BPCs) to a physical quantity of 1
+    const rawQty = Number(obj.quantity);
+    const safeQuantity = (rawQty === -1 || rawQty === -2) ? 1 : (isNaN(rawQty) ? 0 : rawQty);
+
+    return [
+      Boolean(obj.is_blueprint_copy),
+      Boolean(obj.is_singleton),
+      obj.item_id ? parseInt(obj.item_id, 10) : '',
+      obj.location_flag || 'Unknown',
+      obj.location_id ? parseInt(obj.location_id, 10) : '',
+      obj.location_type || 'Unknown',
+      safeQuantity,                      // Column G: Physical quantity (normalized)
+      obj.type_id ? parseInt(obj.type_id, 10) : 0 // Column H: Clean EVE Type ID integer
+    ];
+  });
 
   log.info(`[SUCCESS] Assets synced: ${mappedAssets.length} items.`);
   return [ASSET_CACHE_HEADERS, ...mappedAssets];
@@ -107,165 +134,257 @@ function _fetchAssetsConcurrently(authName) {
  */
 function cacheAllCorporateAssetsWorker(ss) {
   const funcName = 'cacheAllCorporateAssetsWorker';
-  const START_TIME = new Date().getTime();
-  const SCRIPT_PROP = PropertiesService.getScriptProperties();
-  const workerLog = (typeof LoggerEx !== 'undefined' ? LoggerEx.withTag('ASSET_WORKER') : console);
 
-  const PROP_KEY_STEP = 'AssetCache_JobStatus';
-  const PROP_KEY_WRITE_INDEX = 'AssetCache_RowIndex';
-  const PROP_KEY_CHUNK_SIZE = 'AssetCache_ChunkSize';
-  const ASSET_CACHE_DATA_KEY = 'AssetCache_Data_Shard';
+  // Wrap the entire worker body in a non-blocking TryLock (15s timeout)
+  const lockAcquired = executeWithTryLock(() => {
+    const START_TIME = new Date().getTime();
+    const SCRIPT_PROP = PropertiesService.getScriptProperties();
+    const workerLog = (typeof LoggerEx !== 'undefined' ? LoggerEx.withTag('ASSET_WORKER') : console);
 
-  const localDelayMs = (typeof RESCHEDULE_DELAY_MS !== 'undefined') ? RESCHEDULE_DELAY_MS : 120000;
+    const PROP_KEY_STEP = 'AssetCache_JobStatus';
+    const PROP_KEY_WRITE_INDEX = 'AssetCache_RowIndex';
+    const PROP_KEY_CHUNK_SIZE = 'AssetCache_ChunkSize';
+    const ASSET_CACHE_DATA_KEY = 'AssetCache_Data_Shard';
 
-  const START_ROW = 3;
-  const START_COL = 1;
-  const TEMP_SHEET_NAME = 'CorpWarehouseStock_Temp';
-  const ASSET_CACHE_HEADERS = [["is_blueprint_copy", "is_singleton", "item_id", "location_flag", "location_id", "location_type", "quantity", "type_id"]];
+    const localDelayMs = (typeof RESCHEDULE_DELAY_MS !== 'undefined') ? RESCHEDULE_DELAY_MS : 120000;
 
-  let currentStep = SCRIPT_PROP.getProperty(PROP_KEY_STEP);
+    const START_ROW = 3;
+    const START_COL = 1;
+    const CACHE_SHEET_NAME = 'CorpWarehouseStock'; // The live sheet
+    const TEMP_SHEET_NAME = 'CorpWarehouseStock_Temp';
+    const ASSET_CACHE_HEADERS = [["is_blueprint_copy", "is_singleton", "item_id", "location_flag", "location_id", "location_type", "quantity", "type_id"]];
 
-  if (currentStep === 'FINALIZING') {
-    workerLog.info(`[Worker] Job is currently FINALIZING. Exiting safely.`);
-    return;
-  }
+    let currentStep = SCRIPT_PROP.getProperty(PROP_KEY_STEP);
 
-  if (!currentStep) {
-    workerLog.info(`[Worker] No job state found. Defaulting to NEW_RUN.`);
-    currentStep = 'NEW_RUN';
-  } else {
-    workerLog.info(`[Worker] Loaded job state: ${currentStep}`);
-  }
-
-  var ss_anchor = ss;
-  if (!ss_anchor || typeof ss_anchor.getSheetByName !== 'function') {
-    ss_anchor = SpreadsheetApp.getActiveSpreadsheet();
-  }
-
-  // ==========================================================================
-  // PHASE 1: FETCH & PREPARE
-  // ==========================================================================
-  if (currentStep === 'NEW_RUN' || currentStep === 'FETCHED') {
-    workerLog.info(`[Worker] State: ${currentStep}. Starting Fetch & Prep.`);
-
-    const authName = (typeof getCorpAuthChar === 'function') ? getCorpAuthChar() : null;
-    if (!authName) workerLog.warn('[Worker] No authorized character found.');
-
-    if (typeof _fetchAssetsConcurrently !== 'function') { workerLog.error('[Worker] missing _fetchAssetsConcurrently'); return; }
-    let allAssets = [];
-    try {
-      allAssets = _fetchAssetsConcurrently(authName);
-    } catch (e) {
-      workerLog.error(`[Worker] Fetch failed: ${e.message}`);
-      return;
+    if (currentStep === 'FINALIZING') {
+      workerLog.info(`[Worker] Job is currently FINALIZING. Exiting safely.`);
+      return true;
     }
 
-    if (!allAssets || allAssets.length <= 1) {
-      workerLog.warn('[Worker] No assets retrieved. Aborting.');
-      return;
+    if (!currentStep) {
+      workerLog.info(`[Worker] No job state found. Defaulting to NEW_RUN.`);
+      currentStep = 'NEW_RUN';
+    } else {
+      workerLog.info(`[Worker] Loaded job state: ${currentStep}`);
     }
 
-    const processedAssets = allAssets.slice(1);
-    if (typeof _chunkAndPut === 'function') _chunkAndPut(ASSET_CACHE_DATA_KEY, JSON.stringify(processedAssets), 21600);
+    var ss_anchor = ss;
+    if (!ss_anchor || typeof ss_anchor.getSheetByName !== 'function') {
+      ss_anchor = SpreadsheetApp.getActiveSpreadsheet();
+    }
 
-    const setupResult = guardedSheetTransaction(() => {
-      const result = prepareTempSheet(ss_anchor, TEMP_SHEET_NAME, ASSET_CACHE_HEADERS[0]);
-      if (!result.success) throw new Error(result.error);
-      return result.state;
-    }, 60000);
+    // ==========================================================================
+    // PHASE 1: FETCH & PREPARE
+    // ==========================================================================
+    if (currentStep === 'NEW_RUN' || currentStep === 'FETCHED') {
+      workerLog.info(`[Worker] State: ${currentStep}. Starting Fetch & Prep.`);
 
-    if (!setupResult.success) {
-      workerLog.warn(`[Worker] Sheet prep failed (${setupResult.error}). Resetting state to NEW_RUN and Rescheduling.`);
-      SCRIPT_PROP.deleteProperty(PROP_KEY_STEP);
-      if (typeof _deleteShardedData === 'function') _deleteShardedData(ASSET_CACHE_DATA_KEY);
-      
+      const authName = (typeof getCorpAuthChar === 'function') ? getCorpAuthChar() : null;
+      if (!authName) workerLog.warn('[Worker] No authorized character found.');
+
+      if (typeof _fetchAssetsConcurrently !== 'function') { workerLog.error('[Worker] missing _fetchAssetsConcurrently'); return true; }
+      let allAssets = [];
+      try {
+        allAssets = _fetchAssetsConcurrently(authName);
+      } catch (e) {
+        workerLog.error(`[Worker] Fetch failed: ${e.message}`);
+        return true;
+      }
+
+      if (!allAssets || allAssets.length <= 1) {
+        workerLog.warn('[Worker] No assets retrieved. Aborting.');
+        return true;
+      }
+
+      // ========================================================================
+      // THE DIFF CHECK (UI STUTTER FIX)
+      // ========================================================================
+      try {
+        // 1. Sort the incoming ESI data by item_id (Index 2) for a deterministic comparison
+        const headers = allAssets[0];
+        const rawData = allAssets.slice(1);
+        rawData.sort((a, b) => (a[2] > b[2] ? 1 : -1));
+
+        // Reassemble the sorted array
+        allAssets = [headers, ...rawData];
+
+        // 2. Fetch the current live hangar sheet
+        const liveSheet = ss_anchor.getSheetByName(CACHE_SHEET_NAME);
+        if (liveSheet) {
+          // Fast bounds check before pulling heavy data
+          const liveLastRow = liveSheet.getLastRow();
+          let isDifferent = false;
+
+          // 3. Fast-Fail Length Check
+          if (liveLastRow !== allAssets.length) {
+            isDifferent = true;
+          } else {
+            // 4. Deep Row-by-Row Comparison
+            // Only pull live data into memory if we know the row counts match
+            const liveData = liveSheet.getRange(1, 1, liveLastRow, allAssets[0].length).getValues();
+            for (let i = 1; i < allAssets.length; i++) { // Skip headers, start at index 1
+              if (liveData[i].join('|') !== allAssets[i].join('|')) {
+                isDifferent = true;
+                break;
+              }
+            }
+          }
+
+          // 5. ABORT IF IDENTICAL
+          if (!isDifferent) {
+            workerLog.info(`[Worker] Diff Check: Hangar is unchanged. Aborting write to prevent UI stutter.`);
+            SCRIPT_PROP.deleteProperty(PROP_KEY_STEP);
+            if (typeof deleteTriggersByName === 'function') deleteTriggersByName(funcName);
+            return true; // The script completely exits!
+          } else {
+            workerLog.info(`[Worker] Diff Check: Changes detected. Proceeding to Atomic Swap.`);
+          }
+        }
+      } catch (diffErr) {
+        workerLog.warn(`[Worker] Diff check failed, proceeding with normal write: ${diffErr.message}`);
+      }
+      // ========================================================================
+
+      const processedAssets = allAssets.slice(1);
+      if (typeof _chunkAndPut === 'function') _chunkAndPut(ASSET_CACHE_DATA_KEY, JSON.stringify(processedAssets), 21600);
+
+      const setupResult = guardedSheetTransaction(() => {
+        const result = prepareTempSheet(ss_anchor, TEMP_SHEET_NAME, ASSET_CACHE_HEADERS[0]);
+        if (!result.success) throw new Error(result.error);
+        return result.state;
+      }, 60000);
+
+      if (!setupResult.success) {
+        workerLog.warn(`[Worker] Sheet prep failed (${setupResult.error}). Resetting state to NEW_RUN and Rescheduling.`);
+        SCRIPT_PROP.deleteProperty(PROP_KEY_STEP);
+        if (typeof _deleteShardedData === 'function') _deleteShardedData(ASSET_CACHE_DATA_KEY);
+
+        deleteTriggersByName(funcName);
+        scheduleOneTimeTrigger(funcName, localDelayMs);
+        return true;
+      }
+
+      SCRIPT_PROP.setProperty(PROP_KEY_WRITE_INDEX, '0');
+      SCRIPT_PROP.deleteProperty(PROP_KEY_CHUNK_SIZE);
+      SCRIPT_PROP.setProperty(PROP_KEY_STEP, 'WRITING');
+
+      workerLog.info(`[Worker] Prep Success. Transitioning to WRITING.`);
       deleteTriggersByName(funcName);
-      scheduleOneTimeTrigger(funcName, localDelayMs);
-      return;
+      scheduleOneTimeTrigger(funcName, 1000);
+      return true;
     }
 
-    SCRIPT_PROP.setProperty(PROP_KEY_WRITE_INDEX, '0');
-    SCRIPT_PROP.deleteProperty(PROP_KEY_CHUNK_SIZE);
-    SCRIPT_PROP.setProperty(PROP_KEY_STEP, 'WRITING');
+    // ==========================================================================
+    // PHASE 2: WRITE (Nitro Mode)
+    // ==========================================================================
+    if (currentStep === 'WRITING') {
+      let cachedJson = (typeof _getAndDechunk === 'function') ? _getAndDechunk(ASSET_CACHE_DATA_KEY) : null;
+      if (!cachedJson) {
+        workerLog.error(`[Worker] CRITICAL: Cache Loss. Resetting Job.`);
+        SCRIPT_PROP.deleteProperty(PROP_KEY_STEP);
+        return true;
+      }
+      let allRowsToWrite = JSON.parse(cachedJson);
 
-    workerLog.info(`[Worker] Prep Success. Transitioning to WRITING.`);
+      const nitro = typeof NITRO_CONFIG !== 'undefined' ? NITRO_CONFIG : { MIN_CHUNK_SIZE: 500 };
+
+      let writeState = {
+        nextBatchIndex: parseInt(SCRIPT_PROP.getProperty(PROP_KEY_WRITE_INDEX) || '0'),
+        ss: ss_anchor,
+        metrics: { startTime: START_TIME },
+        config: {
+          ...nitro,
+          currentChunkSize: parseInt(SCRIPT_PROP.getProperty(PROP_KEY_CHUNK_SIZE) || nitro.MIN_CHUNK_SIZE)
+        },
+        logInfo: (msg) => workerLog.info(msg),
+        logWarn: (msg) => workerLog.warn(msg),
+        logError: (msg) => workerLog.error(msg)
+      };
+      if (writeState.nextBatchIndex === 0) {
+        writeState.config.currentChunkSize = nitro.MIN_CHUNK_SIZE;
+      }
+
+      workerLog.info(`[Worker] Writing to '${TEMP_SHEET_NAME}' (Index: ${writeState.nextBatchIndex}).`);
+
+      const writeResult = writeDataToSheet(TEMP_SHEET_NAME, allRowsToWrite, START_ROW, START_COL, writeState);
+
+      if (writeResult.success) {
+        workerLog.info("Write SUCCESS. Transitioning to FINALIZING.");
+        SCRIPT_PROP.setProperty(PROP_KEY_STEP, 'FINALIZING');
+        SCRIPT_PROP.deleteProperty(PROP_KEY_CHUNK_SIZE);
+        SCRIPT_PROP.deleteProperty(PROP_KEY_WRITE_INDEX);
+
+        // Explicit memory dump
+        allRowsToWrite = null;
+        cachedJson = null;
+
+        // Give V8 two seconds to clear the heap before talking to the Trigger API
+        Utilities.sleep(2000);
+
+        deleteTriggersByName('finalizeAssetCacheJob');
+        scheduleOneTimeTrigger('finalizeAssetCacheJob', 1000);
+        return true;
+      }
+      else if (writeResult.bailout_reason === "PREDICTIVE_BAILOUT" ||
+        (writeResult.error && (writeResult.error.includes("timed out") || writeResult.error.includes("Lock")))) {
+
+        const reason = writeResult.error ? writeResult.error : "Predictive Bailout";
+
+        if (writeResult.error) {
+          // CRITICAL FIX: A Google timeout rolls back the entire batch.
+          // Resuming from nextBatchIndex leaves a massive blank hole.
+          // We MUST abort the partial run and start fresh.
+          workerLog.error(`[Worker] Hard failure (${reason}). Forcing NEW_RUN to prevent ledger corruption.`);
+          SCRIPT_PROP.deleteProperty(PROP_KEY_WRITE_INDEX);
+          
+          // Halve the chunk size to prevent another timeout on the fresh run
+          let currentChunk = writeResult.state?.config?.currentChunkSize || nitro.MIN_CHUNK_SIZE;
+          let nextChunkSize = Math.max(nitro.MIN_CHUNK_SIZE, Math.floor(currentChunk / 2));
+          SCRIPT_PROP.setProperty(PROP_KEY_CHUNK_SIZE, nextChunkSize.toString());
+          
+          SCRIPT_PROP.setProperty(PROP_KEY_STEP, 'NEW_RUN');
+          
+          Utilities.sleep(1000);
+          deleteTriggersByName(funcName);
+          scheduleOneTimeTrigger(funcName, 30000, true);
+          return true;
+        }
+
+        // Predictive Bailouts stopped cleanly and CAN safely resume
+        workerLog.warn(`[Worker] Interrupted (${reason}). Rescheduling to RESUME.`);
+        const nextIndex = writeResult.state.nextBatchIndex.toString();
+        const nextChunkSize = writeResult.state.config.currentChunkSize.toString();
+
+        SCRIPT_PROP.setProperty(PROP_KEY_WRITE_INDEX, nextIndex);
+        SCRIPT_PROP.setProperty(PROP_KEY_CHUNK_SIZE, nextChunkSize);
+
+        Utilities.sleep(1000);
+        deleteTriggersByName(funcName);
+        scheduleOneTimeTrigger(funcName, 30000, true);
+        return true;
+      }
+      else {
+        workerLog.error(`[Worker] Unrecoverable Write Failure: ${writeResult.error}. Resetting state.`);
+        SCRIPT_PROP.deleteProperty(PROP_KEY_STEP);
+        SCRIPT_PROP.deleteProperty(PROP_KEY_WRITE_INDEX);
+        SCRIPT_PROP.deleteProperty(PROP_KEY_CHUNK_SIZE);
+        if (typeof _deleteShardedData === 'function') _deleteShardedData(ASSET_CACHE_DATA_KEY);
+      }
+    }
+
+    if (currentStep !== 'NEW_RUN' && currentStep !== 'FETCHED' && currentStep !== 'WRITING' && currentStep !== 'FINALIZING') {
+      workerLog.warn(`[Worker] Unhandled state encountered: '${currentStep}'. Job may be stuck.`);
+    }
+
+    return true; // Explicitly signal success to lockAcquired
+  }, funcName, 15000); // 15-second tryLock timeout
+
+  // Safely trigger the retry ONLY if the lock genuinely failed to acquire
+  if (lockAcquired === false) {
+    console.warn(`[Worker] Skipping execution of ${funcName}: Script Lock was busy. Rescheduling retry...`);
+    const retryDelayMs = (typeof RESCHEDULE_DELAY_MS !== 'undefined') ? RESCHEDULE_DELAY_MS : 30000;
     deleteTriggersByName(funcName);
-    scheduleOneTimeTrigger(funcName, 1000);
-    return;
-  }
-
-  // ==========================================================================
-  // PHASE 2: WRITE (Nitro Mode)
-  // ==========================================================================
-  if (currentStep === 'WRITING') {
-    let cachedJson = (typeof _getAndDechunk === 'function') ? _getAndDechunk(ASSET_CACHE_DATA_KEY) : null;
-    if (!cachedJson) {
-      workerLog.error(`[Worker] CRITICAL: Cache Loss. Resetting Job.`);
-      SCRIPT_PROP.deleteProperty(PROP_KEY_STEP);
-      return;
-    }
-    let allRowsToWrite = JSON.parse(cachedJson);
-
-    const nitro = typeof NITRO_CONFIG !== 'undefined' ? NITRO_CONFIG : { MIN_CHUNK_SIZE: 500 };
-
-    let writeState = {
-      nextBatchIndex: parseInt(SCRIPT_PROP.getProperty(PROP_KEY_WRITE_INDEX) || '0'),
-      ss: ss_anchor,
-      metrics: { startTime: START_TIME },
-      config: {
-        ...nitro,
-        currentChunkSize: parseInt(SCRIPT_PROP.getProperty(PROP_KEY_CHUNK_SIZE) || nitro.MIN_CHUNK_SIZE)
-      }
-    };
-
-    if (writeState.nextBatchIndex === 0) {
-      writeState.config.currentChunkSize = nitro.MIN_CHUNK_SIZE;
-    }
-
-    workerLog.info(`[Worker] Writing to '${TEMP_SHEET_NAME}' (Index: ${writeState.nextBatchIndex}).`);
-
-    const writeResult = writeDataToSheet(TEMP_SHEET_NAME, allRowsToWrite, START_ROW, START_COL, writeState);
-
-    if (writeResult.success) {
-      workerLog.info("Write SUCCESS. Transitioning to FINALIZING.");
-      SCRIPT_PROP.setProperty(PROP_KEY_STEP, 'FINALIZING');
-      SCRIPT_PROP.deleteProperty(PROP_KEY_CHUNK_SIZE);
-      SCRIPT_PROP.deleteProperty(PROP_KEY_WRITE_INDEX);
-      
-      deleteTriggersByName('finalizeAssetCacheJob');
-      scheduleOneTimeTrigger('finalizeAssetCacheJob', 1000);
-    }
-    else if (writeResult.bailout_reason === "PREDICTIVE_BAILOUT" || 
-             (writeResult.error && (writeResult.error.includes("timed out") || writeResult.error.includes("Lock")))) {
-      
-      const reason = writeResult.error ? writeResult.error : "Predictive Bailout";
-      workerLog.warn(`[Worker] Interrupted (${reason}). Rescheduling to RESUME.`);
-
-      const nextIndex = writeResult.state.nextBatchIndex.toString();
-      let nextChunkSize = writeResult.state.config.currentChunkSize;
-      
-      if (writeResult.error) {
-        nextChunkSize = Math.max(nitro.MIN_CHUNK_SIZE, Math.floor(nextChunkSize / 2));
-      }
-
-      SCRIPT_PROP.setProperty(PROP_KEY_WRITE_INDEX, nextIndex);
-      SCRIPT_PROP.setProperty(PROP_KEY_CHUNK_SIZE, nextChunkSize.toString());
-
-      Utilities.sleep(1000);
-      deleteTriggersByName(funcName);
-      scheduleOneTimeTrigger(funcName, 30000);
-    }
-    else {
-      workerLog.error(`[Worker] Unrecoverable Write Failure: ${writeResult.error}. Resetting state.`);
-      SCRIPT_PROP.deleteProperty(PROP_KEY_STEP);
-      SCRIPT_PROP.deleteProperty(PROP_KEY_WRITE_INDEX);
-      SCRIPT_PROP.deleteProperty(PROP_KEY_CHUNK_SIZE);
-      if (typeof _deleteShardedData === 'function') _deleteShardedData(ASSET_CACHE_DATA_KEY);
-    }
-  }
-
-  if (currentStep !== 'NEW_RUN' && currentStep !== 'FETCHED' && currentStep !== 'WRITING' && currentStep !== 'FINALIZING') {
-    workerLog.warn(`[Worker] Unhandled state encountered: '${currentStep}'. Job may be stuck.`);
+    scheduleOneTimeTrigger(funcName, retryDelayMs, true);
   }
 }
 
@@ -274,25 +393,22 @@ function updateHangarNamedRanges(ss) {
     ss = SpreadsheetApp.getActiveSpreadsheet();
   }
 
-  // 1. Fetch once
   const allNamedRanges = ss.getNamedRanges();
-  
-  // 2. Build local dictionary for instant lookups
   const nrCache = {};
   for (let i = 0; i < allNamedRanges.length; i++) {
     nrCache[allNamedRanges[i].getName()] = allNamedRanges[i];
   }
 
-  // Define all hangars here to keep the engine clean and scalable
+  // Ensure all relevant hangar sheets/divisions are tracked here
   const hangars = [
     { sheetName: "MarketStorage", rangeName: "NR_WAREHOUSE_HANGAR", numColumns: 4 },
-    { sheetName: "MaterialHangar", rangeName: "NR_MATERIAL_HANGAR", numColumns: 3 }
+    { sheetName: "MaterialHangar", rangeName: "NR_MATERIAL_HANGAR", numColumns: 3 },
+    { sheetName: "CorpWarehouseStock", rangeName: "warehouse_unfiltered", numColumns: 8 }
   ];
 
   hangars.forEach(hangar => {
     const sh = ss.getSheetByName(hangar.sheetName);
 
-    // FIX: Safely wipe global caches to ensure fresh reads next time
     if (typeof GLOBALS !== 'undefined') {
       if (GLOBALS.dataCache) GLOBALS.dataCache.delete(hangar.rangeName);
       if (GLOBALS.rangeCache) GLOBALS.rangeCache.delete(hangar.rangeName);
@@ -303,13 +419,16 @@ function updateHangarNamedRanges(ss) {
       return;
     }
 
-    // THE FIX: If the sheet is totally wiped, collapse the range to Row 1 
     const lastRow = Math.max(sh.getLastRow(), 1);
+    
+    // CRITICAL FIX: Clear old content bounds if shrinking to prevent ghosting
+    const maxRows = sh.getMaxRows();
+    if (maxRows > lastRow + 5) {
+      // Optional: clear formatting or unneeded tail rows if ghosting persists
+    }
 
-    // Build the dynamic range based on the config array
     const newRange = sh.getRange(1, 1, lastRow, hangar.numColumns);
 
-    // 3. Execute zero-latency cache check
     if (nrCache[hangar.rangeName]) {
       nrCache[hangar.rangeName].setRange(newRange);
       console.log(`[UPDATE] ${hangar.rangeName} resized to row ${lastRow}.`);
@@ -324,7 +443,6 @@ function finalizeAssetCacheJob(ss) {
   const funcName = 'finalizeAssetCacheJob';
   const log = (typeof LoggerEx !== 'undefined' ? LoggerEx.withTag('ASSET_FINALIZER') : console);
 
-  // 1. Trigger-Safe Spreadsheet Fetch
   if (!ss || typeof ss.getSheetByName !== 'function') {
     ss = SpreadsheetApp.getActiveSpreadsheet();
   }
@@ -338,63 +456,57 @@ function finalizeAssetCacheJob(ss) {
   const ASSET_CACHE_ROW_INDEX_KEY = 'AssetCache_RowIndex';
   const PROP_KEY_CHUNK_SIZE = 'AssetCache_ChunkSize';
 
-  const status = SCRIPT_PROP.getProperty(ASSET_JOB_STATUS_KEY);
-
-  if (status !== 'FINALIZING') {
-    log.warn(`[Finalizer] Called in wrong state (${status}). Aborting.`);
+  if (SCRIPT_PROP.getProperty(ASSET_JOB_STATUS_KEY) !== 'FINALIZING') {
+    log.warn(`[Finalizer] Called in wrong state. Aborting.`);
     return;
   }
+
+  // --- ANTI-RACE CONDITION LOCK ---
+  // Instantly change the state so the maintenance janitor ignores us while we work
+  SCRIPT_PROP.setProperty(ASSET_JOB_STATUS_KEY, 'SWAPPING');
 
   let needsWakeUp = false;
 
   try {
-    const repairMap = {
-      [CACHE_NAMED_RANGE]: 'A1:H'
-    };
+    const repairMap = { [CACHE_NAMED_RANGE]: 'A1:H' };
 
-    // 3. Execute the swap AND dependency updates while calculations are strictly frozen
     const transactionResult = guardedSheetTransaction(() => {
-      // [ANESTHESIA] - Put the sheet to sleep ONLY after acquiring the lock
       needsWakeUp = pauseSheet(ss);
-      
       log.info('[Finalizer] Performing ATOMIC SWAP.');
-      
-      // Pass TRUE to holdAnesthesia, telling the swap function we will wake the sheet ourselves
-     const swapRes = atomicSwapAndFlush(ss, CACHE_SHEET_NAME, TEMP_SHEET_NAME, repairMap, true, false);
 
-      // [DEPENDENCY INJECTION] - Update Hangars under Anesthesia to prevent calculation timeouts
-      if (swapRes && swapRes.success) {
+      const swapRes = atomicSwapAndFlush(ss, CACHE_SHEET_NAME, TEMP_SHEET_NAME, repairMap, true, false);
+
+      if (swapRes?.success) {
         try {
           log.info(`[Finalizer] Swap successful. Updating Hangar ranges under anesthesia...`);
           updateHangarNamedRanges(ss);
           log.info(`[Finalizer] Hangar ranges updated safely.`);
         } catch (hangarErr) {
-          log.warn(`[Finalizer] Hangar update failed, but proceeding with swap success: ${hangarErr.message}`);
+          log.warn(`[Finalizer] Hangar update failed, but proceeding: ${hangarErr.message}`);
         }
       }
 
       return swapRes;
     }, 60000);
 
-    // 4. [WAKE UP] - Turn calculations back on. The sheet will now calculate ONCE with all new bounds.
     if (needsWakeUp) {
       wakeUpSheet(ss);
-      needsWakeUp = false; // reset so the catch block doesn't double-fire
+      needsWakeUp = false;
     }
 
-    // --- ERROR HANDLING ---
-
-    if (!transactionResult.success) {
-      log.warn(`[Finalizer] Transaction Failed: ${transactionResult.error}. Retrying in 2 minutes.`);
-      scheduleOneTimeTrigger(funcName, 120000);
+    if (!transactionResult?.success) {
+      log.warn(`[Finalizer] Transaction Failed: ${transactionResult?.error}. Retrying in 2 minutes.`);
+      SCRIPT_PROP.setProperty(ASSET_JOB_STATUS_KEY, 'FINALIZING'); // <-- ADD THIS LINE
+      scheduleOneTimeTrigger(funcName, 120000, true);
       return;
     }
 
     const swapState = transactionResult.state || {};
 
     if (!swapState.success) {
-      if (swapState.errorMessage && swapState.errorMessage.includes("not found")) {
-        log.error(`[Finalizer] CRITICAL: Temp sheet missing. Clearing state.`);
+      const errMsg = swapState.errorMessage || '';
+      if (errMsg.includes("not found") || errMsg.includes("contains no data")) {
+        log.error(`[Finalizer] CRITICAL: Temp sheet missing or empty. Cleaning up and aborting.`);
         if (typeof _deleteShardedData === 'function') _deleteShardedData(ASSET_CACHE_DATA_KEY);
         SCRIPT_PROP.deleteProperty(ASSET_CACHE_ROW_INDEX_KEY);
         SCRIPT_PROP.deleteProperty(ASSET_JOB_STATUS_KEY);
@@ -402,13 +514,13 @@ function finalizeAssetCacheJob(ss) {
         deleteTriggersByName('cacheAllCorporateAssetsWorker');
         return;
       }
-      log.warn(`[Finalizer] Swap Failed: ${swapState.errorMessage}. Retrying in 2 minutes.`);
-      scheduleOneTimeTrigger(funcName, 120000);
+      log.warn(`[Finalizer] Swap Failed: ${errMsg}. Retrying in 2 minutes.`);
+      SCRIPT_PROP.setProperty(ASSET_JOB_STATUS_KEY, 'FINALIZING'); // <-- ADD THIS LINE
+      scheduleOneTimeTrigger(funcName, 120000, true);
       return;
     }
 
-    // --- CLEANUP ON SUCCESS ---
-
+    // Success cleanup
     if (typeof _deleteShardedData === 'function') _deleteShardedData(ASSET_CACHE_DATA_KEY);
     SCRIPT_PROP.deleteProperty(ASSET_CACHE_ROW_INDEX_KEY);
     SCRIPT_PROP.deleteProperty(ASSET_JOB_STATUS_KEY);
@@ -421,6 +533,8 @@ function finalizeAssetCacheJob(ss) {
 
   } catch (e) {
     log.error(`[Finalizer] Unexpected Error: ${e.message}`);
-    if (needsWakeUp) wakeUpSheet(ss);
+    if (needsWakeUp) {
+      try { wakeUpSheet(ss); } catch (err) { }
+    }
   }
 }

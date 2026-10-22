@@ -1,23 +1,199 @@
 // ==========================================
 // DAILY MAINTENANCE & EMERGENCY TOOLS
 // ==========================================
-
-function runDowntimeMaintenance() {
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
-  var LOG = typeof LoggerEx !== 'undefined' ? LoggerEx.withTag('MAINTENANCE') : console;
+function runDowntimeMaintenance(ss) {
+  ss = (ss && typeof ss.getSheetByName === 'function') ? ss : SpreadsheetApp.getActiveSpreadsheet();
+  const LOG = typeof LoggerEx !== 'undefined' ? LoggerEx.withTag('MAINTENANCE') : console;
 
   LOG.info("Starting Daily Ledger Maintenance...");
-  if (typeof pauseSheet === 'function') pauseSheet(ss);
 
- try {
-    ML.forSheet("Material_Ledger").condenseHistory(30, ['type_id', 'source', 'char'], true);
-    LOG.info("Material Ledger Condensed.");
-
-    ML.forSheet("Sales_Ledger").condenseHistory(30, ['type_id', 'source', 'char'], true);
-    LOG.info("Sales Ledger Condensed.");
-  } catch (e) {
-    LOG.error("Maintenance Error: " + e.message);
+  let needsWakeUp = false;
+  try {
+    if (typeof pauseSheet === 'function') {
+      needsWakeUp = pauseSheet(ss);
+    }
+  } catch (pauseErr) {
+    LOG.warn("Failed to set pause utility flags: " + pauseErr.message);
   }
+
+  try {
+    if (typeof ML !== 'undefined' && typeof ML.forSheet === 'function') {
+      ML.forSheet("Material_Ledger").condenseHistory(30, ['type_id', 'source', 'char'], true);
+      LOG.info("Material Ledger Condensed.");
+
+      ML.forSheet("Sales_Ledger").condenseHistory(30, ['type_id', 'source', 'char'], true);
+      LOG.info("Sales Ledger Condensed.");
+    } else {
+      LOG.error("Material Ledger library (ML) is not defined.");
+    }
+  } catch (e) {
+    LOG.error("Maintenance Error during ledger condensation: " + e.message);
+  } finally {
+    if (needsWakeUp && typeof wakeUpSheet === 'function') {
+      try {
+        wakeUpSheet(ss);
+      } catch (wakeErr) {
+        LOG.error("Failed to wake up sheet: " + wakeErr.message);
+      }
+    }
+  }
+}
+
+function runMaterialLedgerMaintenance(ss) {
+  ss = (ss && typeof ss.getSheetByName === 'function') ? ss : SpreadsheetApp.getActiveSpreadsheet();
+  const LOG = typeof LoggerEx !== 'undefined' ? LoggerEx.withTag('MAINTENANCE') : console;
+
+  LOG.info("Starting Material Ledger Daily Maintenance...");
+  let needsWakeUp = false;
+  try {
+    if (typeof pauseSheet === 'function') needsWakeUp = pauseSheet(ss);
+    if (typeof ML !== 'undefined' && typeof ML.forSheet === 'function') {
+      ML.forSheet("Material_Ledger").condenseHistory(30, ['type_id', 'source', 'char'], true);
+      LOG.info("Material Ledger Condensed Successfully.");
+    }
+  } catch (e) {
+    LOG.error("Material Ledger Maintenance Error: " + e.message);
+  } finally {
+    if (needsWakeUp && typeof wakeUpSheet === 'function') {
+      try { wakeUpSheet(ss); } catch (wakeErr) { LOG.error("Failed to wake up sheet: " + wakeErr.message); }
+    }
+  }
+}
+
+function runSalesLedgerMaintenance(ss) {
+  ss = (ss && typeof ss.getSheetByName === 'function') ? ss : SpreadsheetApp.getActiveSpreadsheet();
+  const LOG = typeof LoggerEx !== 'undefined' ? LoggerEx.withTag('MAINTENANCE') : console;
+
+  LOG.info("Starting Sales Ledger Daily Maintenance...");
+  let needsWakeUp = false;
+  try {
+    if (typeof pauseSheet === 'function') needsWakeUp = pauseSheet(ss);
+    if (typeof ML !== 'undefined' && typeof ML.forSheet === 'function') {
+      ML.forSheet("Sales_Ledger").condenseHistory(30, ['type_id', 'source', 'char'], true);
+      LOG.info("Sales Ledger Condensed Successfully.");
+    }
+  } catch (e) {
+    LOG.error("Sales Ledger Maintenance Error: " + e.message);
+  } finally {
+    if (needsWakeUp && typeof wakeUpSheet === 'function') {
+      try { wakeUpSheet(ss); } catch (wakeErr) { LOG.error("Failed to wake up sheet: " + wakeErr.message); }
+    }
+  }
+}
+
+function healMaterialLedger(ss) {
+  if (!ss) ss = SpreadsheetApp.getActiveSpreadsheet();
+  const ledgerAPI = ML.forSheet('Material_Ledger', ss);
+  const existingLedger = ledgerAPI.query({ source: "INDUSTRY" }) || [];
+
+  if (!Array.isArray(existingLedger) || existingLedger.length === 0) {
+    console.log("No industry ledger records found to heal.");
+    return;
+  }
+
+  let healedCount = 0;
+  const updatedObjects = [];
+  let needsWakeUp = false;
+
+  if (typeof pauseSheet === 'function') needsWakeUp = pauseSheet(ss);
+
+  try {
+    for (const record of existingLedger) {
+      const qty = Number(record.qty) || 1;
+      const unitVal = Number(String(record.unit_value_filled).replace(/,/g, '').replace(' ISK', '')) || 0;
+
+      if (qty > 10 && unitVal > 1000000) {
+        const correctedUnitCost = unitVal / qty;
+        record.unit_value_filled = correctedUnitCost;
+
+        let meta = {};
+        if (record.metadata) {
+          if (typeof record.metadata === 'object') {
+            meta = record.metadata;
+          } else if (typeof record.metadata === 'string') {
+            try {
+              meta = JSON.parse(record.metadata);
+            } catch (e) {
+              meta = {};
+            }
+          }
+        }
+        meta.healed_at = new Date().getTime();
+        record.metadata = meta;
+
+        if (typeof record.date === 'string' && record.date.includes(':')) {
+          const cleanDateStr = record.date.split(':')[0];
+          const parsedDate = new Date(cleanDateStr);
+          record.date = !isNaN(parsedDate.getTime()) ? parsedDate : new Date();
+        } else if (!record.date || !(record.date instanceof Date) && isNaN(new Date(record.date).getTime())) {
+          record.date = new Date();
+        }
+
+        updatedObjects.push(record);
+        healedCount++;
+      }
+    }
+
+    if (updatedObjects.length > 0) {
+      // Chunk writes into batches of 50 to prevent Spreadsheet timeout
+      const CHUNK_SIZE = 50;
+      for (let i = 0; i < updatedObjects.length; i += CHUNK_SIZE) {
+        const chunk = updatedObjects.slice(i, i + CHUNK_SIZE);
+        ledgerAPI.upsert(['source', 'type_id', 'contract_id'], chunk, true);
+        console.log(`[LEDGER HEALED] Processed batch ${Math.floor(i / CHUNK_SIZE) + 1} of ${Math.ceil(updatedObjects.length / CHUNK_SIZE)}...`);
+      }
+      console.log(`[LEDGER HEALED] Successfully corrected ${healedCount} corrupted industry rows.`);
+    } else {
+      console.log("[LEDGER HEALED] No corrupted batch-total rows detected.");
+    }
+
+  } catch (e) {
+    // Assuming LOG is defined in your global scope, otherwise use console.error
+    if (typeof LOG !== 'undefined') {
+      LOG.error("Maintenance Error: " + e.message);
+    } else {
+      console.error("Maintenance Error: " + e.message);
+    }
+  } finally {
+    // This guarantees the sheet wakes back up no matter what happens inside the try block
+    if (needsWakeUp && typeof wakeUpSheet === 'function') wakeUpSheet(ss);
+  }
+}
+
+function FIX_LEDGER_DATES() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheets = ["Sales_Ledger", "Material_Ledger"];
+
+  sheets.forEach(sheetName => {
+    const sheet = ss.getSheetByName(sheetName);
+    if (!sheet) return;
+
+    const data = sheet.getDataRange().getValues();
+    const headers = data[0].map(h => String(h).trim().toLowerCase());
+    const dateCol = headers.indexOf('date');
+
+    if (dateCol === -1) return;
+
+    let updated = 0;
+    for (let i = 1; i < data.length; i++) {
+      const val = data[i][dateCol];
+      // Find strings that look like dates and force convert them
+      if (typeof val === 'string' && val.includes('-') && val.includes(':')) {
+        const parsed = new Date(val);
+        if (!isNaN(parsed.getTime())) {
+          data[i][dateCol] = parsed;
+          updated++;
+        }
+      }
+    }
+
+    if (updated > 0) {
+      sheet.getDataRange().setValues(data);
+      console.log(`[SUCCESS] Fixed ${updated} broken text dates in ${sheetName}.`);
+    } else {
+      console.log(`[OK] No broken dates found in ${sheetName}.`);
+    }
+  });
 }
 
 
@@ -81,7 +257,7 @@ function purgeLedger(sheetName) {
   var LOG = typeof LoggerEx !== 'undefined' ? LoggerEx.withTag('DEDUPE') : console;
   LOG.info(`Starting ${sheetName} Purge...`);
   try {
-    var res = ML.forSheet(sheetName).dedupeExisting(['date', 'type_id', 'source', 'char','contract_id']);
+    var res = ML.forSheet(sheetName).dedupeExisting(['date', 'type_id', 'source', 'char', 'contract_id']);
     LOG.info(`${sheetName}: Purged ${res.removed} duplicates.`);
   } catch (e) {
     LOG.error("Purge Failed: " + e.message);
@@ -109,7 +285,7 @@ function getCachedData(ss, rangeName) {
 // ==========================================
 
 var ML = (function () {
-  var HEAD = ['date', 'type_id', 'item_name', 'qty', 'unit_value', 'source', 'contract_id', 'char', 'unit_value_filled'];
+  var HEAD = ['date', 'type_id', 'item_name', 'qty', 'unit_value', 'source', 'contract_id', 'char', 'unit_value_filled', 'metadata'];
 
   /**
    * Headers Row 1
@@ -276,7 +452,7 @@ var ML = (function () {
 
       let needsWakeUp = false;
       let finalRowsCount = last - 1;
-      const initialUpdatesCount = updates.size; 
+      const initialUpdatesCount = updates.size;
 
       // 5. WRITE
       try {
@@ -325,11 +501,13 @@ var ML = (function () {
       if (!data || data.length < 2) return [];
       return data.slice(1).map(row => {
         const obj = {};
-        HEAD_CURRENT.forEach((h, i) => obj[h] = row[i]);
+        // FIX: Force all properties to lowercase so updateBlendedSummary can safely read them
+        HEAD_LOWER.forEach((h, i) => obj[h] = row[i]);
         if (typeof criteria === 'object') {
           for (let key in criteria) {
-            if (Array.isArray(criteria[key]) && !criteria[key].includes(obj[key])) return null;
-            else if (!Array.isArray(criteria[key]) && obj[key] != criteria[key]) return null;
+            const lowerKey = String(key).toLowerCase().trim();
+            if (Array.isArray(criteria[key]) && !criteria[key].includes(obj[lowerKey])) return null;
+            else if (!Array.isArray(criteria[key]) && obj[lowerKey] != criteria[key]) return null;
           }
         }
         return obj;
@@ -347,38 +525,80 @@ var ML = (function () {
       const rows = data.slice(1);
       const cutoffDate = new Date();
       cutoffDate.setDate(cutoffDate.getDate() - cutoffDays);
+      cutoffDate.setHours(0, 0, 0, 0);
 
       const keptRows = [];
       const condensedGroups = new Map();
+      const metadataIdx = HEAD_LOWER.indexOf('metadata');
+
+      // Helper to safely extract JSON metadata
+      // Helper to safely extract JSON or malformed metadata
+      function parseMeta(metaStr) {
+        if (!metaStr || typeof metaStr !== 'string') return {};
+        let obj = {};
+
+        // Regex extracts keys and numbers from both {"runs": 10} and {me=10.0} 
+        const regex = /([a-zA-Z0-9_]+)["']?\s*[=:]\s*(-?\d+\.?\d*)/g;
+        let match;
+
+        while ((match = regex.exec(metaStr)) !== null) {
+          obj[match[1]] = Number(match[2]);
+        }
+
+        return obj;
+      }
 
       rows.forEach(row => {
         const rawDate = row[idxDate];
-        const dateStr = String(rawDate || "").substring(0, 10);
         const rowDate = (rawDate instanceof Date) ? rawDate : new Date(rawDate || 0);
 
         if (rowDate < cutoffDate) {
-          const k = keys.map(key => {
+          const yearMonth = `${rowDate.getFullYear()}-${String(rowDate.getMonth() + 1).padStart(2, '0')}`;
+
+          const baseKey = keys.map(key => {
             const idx = HEAD_LOWER.indexOf(String(key).toLowerCase());
             return _normalizeKeySegment(row[idx], HEAD_LOWER[idx]);
           }).join('|');
 
+          const k = `${yearMonth}|${baseKey}`;
+
           const idxUnitValue = HEAD_LOWER.indexOf('unit_value');
           const actualPrice = Number(row[idxUnitValue]) || Number(row[idxUnitValueFilled]) || 0;
+          const rowQty = Number(row[idxQty]) || 0;
+
+          // Parse row metadata
+          const rowMeta = metadataIdx !== -1 ? parseMeta(row[metadataIdx]) : {};
 
           if (!condensedGroups.has(k)) {
             let newRow = [...row];
-            cutoffDate.setHours(0, 0, 0, 0);
-            newRow[idxDate] = new Date(cutoffDate.getTime());
-            newRow.total_cost = Number(row[idxQty]) * actualPrice;
+            let bucketDate = new Date(rowDate.getFullYear(), rowDate.getMonth(), 1);
+            newRow[idxDate] = bucketDate;
+            newRow.total_cost = rowQty * actualPrice;
 
             if (idxUnitValue !== -1) newRow[idxUnitValue] = '';
+
+            // Initialize metadata weighted tracker
+            newRow._metaTracker = {};
+            for (let mKey in rowMeta) {
+              let val = Number(rowMeta[mKey]);
+              if (!isNaN(val)) newRow._metaTracker[mKey] = val * rowQty;
+            }
+
             condensedGroups.set(k, newRow);
           } else {
             let group = condensedGroups.get(k);
-            const newQty = Number(row[idxQty]) || 0;
-            const newCost = newQty * actualPrice;
+            const newCost = rowQty * actualPrice;
 
-            group[idxQty] = Number(group[idxQty]) + newQty;
+            // Update metadata weighted tracker
+            if (!group._metaTracker) group._metaTracker = {};
+            for (let mKey in rowMeta) {
+              let val = Number(rowMeta[mKey]);
+              if (!isNaN(val)) {
+                group._metaTracker[mKey] = (group._metaTracker[mKey] || 0) + (val * rowQty);
+              }
+            }
+
+            group[idxQty] = Number(group[idxQty]) + rowQty;
             group.total_cost += newCost;
 
             const totalQty = Number(group[idxQty]);
@@ -392,6 +612,19 @@ var ML = (function () {
 
       const condensedRows = Array.from(condensedGroups.values()).map(r => {
         delete r.total_cost;
+
+        // Finalize metadata averages
+        const totalQty = Number(r[idxQty]) || 1;
+        if (r._metaTracker && metadataIdx !== -1) {
+          let finalMeta = {};
+          for (let mKey in r._metaTracker) {
+            // Calculate average and round to 2 decimal places to avoid floating point bloat
+            finalMeta[mKey] = Number((r._metaTracker[mKey] / totalQty).toFixed(2));
+          }
+          r[metadataIdx] = Object.keys(finalMeta).length > 0 ? JSON.stringify(finalMeta) : '';
+        }
+        delete r._metaTracker;
+
         return r;
       });
 
@@ -405,13 +638,12 @@ var ML = (function () {
 
         if (finalRows.length > 0) {
           sh.getRange(2, 1, finalRows.length, HEAD_CURRENT.length).setValues(finalRows);
-          
-          // --- THE BLOAT GENERATOR FIX ---
+
           const rowsDiff = (lastRow - 1) - finalRows.length;
           if (rowsDiff > 0) {
             sh.deleteRows(finalRows.length + 2, rowsDiff);
           }
-          
+
           GLOBALS.dataCache.delete(rangeName);
           updateBlendedSummary();
         }
@@ -421,6 +653,7 @@ var ML = (function () {
         if (!holdAnesthesia && needsWakeUp && typeof wakeUpSheet === 'function') wakeUpSheet(ss);
       }
     }
+
 
     function dedupeExisting(keys) {
       const keyIndices = keys.map(k => {
@@ -464,7 +697,7 @@ var ML = (function () {
 
         if (last > 1) sh.getRange(2, 1, last - 1, HEAD_CURRENT.length).clearContent();
         sh.getRange(2, 1, allValues.length, HEAD_CURRENT.length).setValues(allValues);
-        
+
         const rowsDiff = (last - 1) - allValues.length;
         if (rowsDiff > 0) {
           sh.deleteRows(allValues.length + 2, rowsDiff);
@@ -485,7 +718,8 @@ var ML = (function () {
       }
     }
 
-    function updateBlendedSummary() {
+    function updateBlendedSummary(sheetName = "Material_Ledger") {
+      const ss = SpreadsheetApp.getActiveSpreadsheet();
       const isMaterial = (sheetName === "Material_Ledger");
       const targetSheetName = isMaterial ? "Blended_Cost" : "Blended_Sales";
       const targetRangeName = isMaterial ? "NR_BLENDED_COST" : "NR_BLENDED_SALES";
@@ -496,8 +730,28 @@ var ML = (function () {
         return;
       }
 
-      const ledgerData = query();
+      // NOTE: Ensure your query() function is globally accessible or replace this with the logic to fetch ledger data
+      const ledgerData = query(sheetName);
       if (!ledgerData || ledgerData.length === 0) return;
+
+      const now = new Date();
+      now.setHours(0, 0, 0, 0);
+
+      // ADDED: 3-Day Cutoff Definition
+      const cutoff3d = new Date(now);
+      cutoff3d.setDate(cutoff3d.getDate() - 3);
+
+      const cutoff5d = new Date(now);
+      cutoff5d.setDate(cutoff5d.getDate() - 5);
+
+      const cutoff7d = new Date(now);
+      cutoff7d.setDate(cutoff7d.getDate() - 7);
+
+      const cutoff30d = new Date(now);
+      cutoff30d.setDate(cutoff30d.getDate() - 30);
+
+      const cutoff90d = new Date(now);
+      cutoff90d.setDate(cutoff90d.getDate() - 90);
 
       const summaryMap = new Map();
 
@@ -505,45 +759,115 @@ var ML = (function () {
         const id = Number(row.type_id);
         const qty = Number(row.qty) || 0;
         const price = Number(row.unit_value) || Number(row.unit_value_filled) || 0;
+        const rawDate = row.date;
+        const rowDate = (rawDate instanceof Date) ? rawDate : new Date(rawDate || 0);
 
-        if (!id || qty <= 0 || price <= 0) return;
+        if (!id || qty === 0) return;
 
         if (!summaryMap.has(id)) {
-          summaryMap.set(id, { type_id: id, total_qty: 0, total_sum: 0 });
+          summaryMap.set(id, {
+            type_id: id,
+            total_qty: 0,
+            total_sum: 0,
+            // ADDED: 3-Day Base Variables
+            qty_3d: 0,
+            sum_3d: 0,
+            qty_5d: 0,
+            sum_5d: 0,
+            qty_7d: 0,
+            sum_7d: 0,
+            qty_30d: 0,
+            sum_30d: 0,
+            qty_90d: 0,
+            sum_90d: 0
+          });
         }
 
         const current = summaryMap.get(id);
+
+        // 1. Lifetime Totals
         current.total_qty += qty;
-        current.total_sum += (qty * price);
+        current.total_sum += (qty * price); // FIX: Restored multiplier
+
+        // 2. ADDED: 3-Day Window
+        if (rowDate >= cutoff3d) {
+          current.qty_3d += qty;
+          current.sum_3d += (qty * price); // FIX: Restored multiplier
+        }
+
+        // 3. 5-Day Window
+        if (rowDate >= cutoff5d) {
+          current.qty_5d += qty;
+          current.sum_5d += (qty * price); // FIX: Restored multiplier
+        }
+
+        // 4. 7-Day Window
+        if (rowDate >= cutoff7d) {
+          current.qty_7d += qty;
+          current.sum_7d += (qty * price); // FIX: Restored multiplier
+        }
+
+        // 5. 30-Day Window
+        if (rowDate >= cutoff30d) {
+          current.qty_30d += qty;
+          current.sum_30d += (qty * price); // FIX: Restored multiplier
+        }
+
+        // 6. 90-Day Window
+        if (rowDate >= cutoff90d) {
+          current.qty_90d += qty;
+          current.sum_90d += (qty * price); // FIX: Restored multiplier
+        }
       });
 
-      const columnsToSave = ['type_id', 'total_sum', 'unit_weighted_average'];
+      const columnsToSave = [
+        'type_id',
+        'total_sum',
+        'unit_weighted_average', // Lifetime Weighted Average
+        'total_qty',
+        'qty_3d',    // ADDED: 3-day header for cost cascade
+        'unit_3d',   // ADDED: 3-day header for cost cascade
+        'qty_5d',
+        'unit_5d',
+        'qty_7d',
+        'unit_7d',
+        'qty_30d',
+        'unit_30d',
+        'qty_90d',
+        'unit_90d'
+      ];
       const outputData = [];
 
       summaryMap.forEach(obj => {
         obj.unit_weighted_average = obj.total_qty !== 0 ? Number((obj.total_sum / obj.total_qty).toFixed(6)) : 0;
+        // ADDED: 3-Day Division Logic
+        obj.unit_3d = obj.qty_3d !== 0 ? Number((obj.sum_3d / obj.qty_3d).toFixed(6)) : 0;
+        obj.unit_5d = obj.qty_5d !== 0 ? Number((obj.sum_5d / obj.qty_5d).toFixed(6)) : 0;
+        obj.unit_7d = obj.qty_7d !== 0 ? Number((obj.sum_7d / obj.qty_7d).toFixed(6)) : 0;
+        obj.unit_30d = obj.qty_30d !== 0 ? Number((obj.sum_30d / obj.qty_30d).toFixed(6)) : 0;
+        obj.unit_90d = obj.qty_90d !== 0 ? Number((obj.sum_90d / obj.qty_90d).toFixed(6)) : 0;
+
         const rowArray = columnsToSave.map(col => obj[col] !== undefined ? obj[col] : '');
         outputData.push(rowArray);
       });
 
       if (outputData.length === 0) return;
 
-      // 3. Clear previous content starting at Row 2 (protecting your static sheet headers)
+      // IMPORTANT: Manually write headers to Row 1 so the _getColIndexMap function can find 'unit_3d'
+      summarySheet.getRange(1, 1, 1, columnsToSave.length).setValues([columnsToSave]);
+
       const sumLast = summarySheet.getLastRow();
       if (sumLast > 1) {
-        summarySheet.getRange(2, 1, sumLast - 1, columnsToSave.length).clearContent();
+        summarySheet.getRange(2, 1, sumLast - 1, columnsToSave.length).clearContent(); // FIX: Restored minus sign
       }
 
-      // 4. Write pure data starting at Row 2
       summarySheet.getRange(2, 1, outputData.length, columnsToSave.length).setValues(outputData);
 
-      // --- THE BLOAT GENERATOR FIX ---
-      const rowsDiff = (sumLast - 1) - outputData.length;
+      const rowsDiff = (sumLast - 1) - outputData.length; // FIX: Restored minus sign
       if (rowsDiff > 0) {
         summarySheet.deleteRows(outputData.length + 2, rowsDiff);
       }
 
-      // 5. Update the named range to span the entire block INCLUDING the static headers on Row 1
       ss.setNamedRange(targetRangeName, summarySheet.getRange(1, 1, outputData.length + 1, columnsToSave.length));
 
       if (typeof GLOBALS !== 'undefined' && GLOBALS.dataCache) {
@@ -555,7 +879,8 @@ var ML = (function () {
       upsert: upsertBy,
       query: query,
       condenseHistory: condenseHistory,
-      dedupeExisting: dedupeExisting
+      dedupeExisting: dedupeExisting,
+      updateBlendedSummary: updateBlendedSummary 
     };
   }
 

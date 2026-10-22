@@ -18,65 +18,27 @@ function _L_info(tag, obj) {
   try {
     if (typeof LoggerEx !== 'undefined' && LoggerEx.log) LoggerEx.log(tag, obj);
     else console.log(tag, obj);
-  } catch (_) {}
+  } catch (_) { }
 }
 
 
-/**
- * Public function for menu use to trigger a full recalculation cycle.
- * This runs the cache warmer (synchronously, potentially timing out) and 
- * nudges the sheet to re-evaluate formulas.
- * NOTE: For robust background updates, rely on masterOrchestrator schedules.
- */
-function Full_Recalculate_Cycle() {
-  const log = LoggerEx.withTag('FULL_RECALC');
-  log.info('Starting full recalculation cycle...');
-
-  // --- Step 1: Run Cache Warmer (Synchronous Call) ---
-  // If the cache warmer takes > 6 minutes, this execution will fail, 
-  // but it ensures the cache is hot for the subsequent recalculation.
-  try {
-    // Assuming fuzzworkCacheRefresh is available in the global scope or another loaded file
-    if (typeof fuzzworkCacheRefresh_TimeGated === 'function') {
-        // Use the time-gated function built for the orchestrator
-        fuzzworkCacheRefresh_TimeGated();
-    } else if (typeof fuzzworkCacheRefresh === 'function') {
-        fuzzworkCacheRefresh();
-    }
-    log.info('Fuzzworks queue processed.');
-  } catch (e) {
-    log.warn('Fuzzworks refresh failed (likely queue empty or network issue).', e.message);
+function debugFlagSheet() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sh = ss.getSheetByName(UTILITY_SHEET);
+  
+  if (!sh) {
+    console.error("Sheet '" + UTILITY_SHEET + "' not found!");
+    return;
   }
-
-  // --- Step 2: Trigger Asynchronous Sheet Recalculation ---
-  // Nudge a specific cell with a new timestamp to force recalculation of volatile formulas.
-  try {
-    const ss = SpreadsheetApp.getActiveSpreadsheet();
-    // Using RangeByName is safer for dynamic sheets than A1 notation if the sheet changes name
-    const range = ss.getRangeByName(RECALC_CELL_SPEC) || ss.getRange(RECALC_CELL_SPEC);
-
-    if (range) {
-      const newValue = new Date().getTime(); // Use a timestamp for a guaranteed change
-      
-      // NOTE: We rely on the sheet calculating asynchronously after the script finishes.
-      range.setValue(newValue);
-      log.info(`Recalculation trigger sent to sheet (${RECALC_CELL_SPEC}) with value: ${newValue}`);
-    } else {
-      log.error(`Recalculation cell target not found: ${RECALC_CELL_SPEC}`);
-    }
-  } catch (e) {
-    log.error('Failed to set sheet recalculation trigger cell.', e.message);
-  }
-
-  // --- NEW: Update Need To Buy List ---
-  try {
-    generateRestockQuery(); // <--- Add this line
-    log.info('Need To Buy list regenerated.');
-  } catch (e) {
-    log.warn('Failed to regenerate restock list inside refresh cycle.', e.message);
-  }
-
-  log.info('Full recalculate cycle finished. Script will now exit.');
+  
+  const targetRange = sh.getRange(A1_ALL_RESET);
+  console.log("Current values in " + A1_ALL_RESET + ":", targetRange.getValues());
+  
+  // Try writing 0 directly and flushing
+  targetRange.setValues([[0, 0, 0]]);
+  SpreadsheetApp.flush();
+  
+  console.log("Values after forced write of 0:", targetRange.getValues());
 }
 
 
@@ -84,11 +46,11 @@ function Full_Recalculate_Cycle() {
 // --- LEGACY FLAG MANAGEMENT (Safe for Menu Use) ---
 
 const REFRESH_DELAY_MS = 300;
-const UTILITY_SHEET    = "Utility";
-const A1_ALL_RESET     = "B3:D3";
-const A1_DYNAMIC       = "B3";
-const A1_STATIC        = "C3";
-const A1_ESI           = "D3";
+const UTILITY_SHEET = "Utility";
+const A1_ALL_RESET = "B3:D3";
+const A1_DYNAMIC = "B3";
+const A1_STATIC = "C3";
+const A1_ESI = "D3";
 
 /**
  * Helper to acquire document lock
@@ -96,8 +58,14 @@ const A1_ESI           = "D3";
  */
 function withLock_(fn) {
   const lock = LockService.getDocumentLock();
-  lock.waitLock(30000); // 30s wait time for document lock
-  try { fn(); } finally { lock.releaseLock(); }
+  if (!lock.tryLock(30000)) {
+    throw new Error("Lock timeout: another process was holding the lock for too long.");
+  }
+  try {
+    fn();
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 function sheet_() {
@@ -119,33 +87,50 @@ function nudge_(a1) {
 }
 
 
-/**
- * Public menu function to reset all flags and set dynamic flag.
- */
 function refreshData() {
-    withLock_(function () { 
-        const sh = sheet_();
-        
-        // 1. Reset all flags to 0 (ensures formulas re-check conditions)
-        sh.getRange(A1_ALL_RESET).setValues([[0, 0, 0]]);
-        SpreadsheetApp.flush(); // Flush immediately to force reset 
-        
-        // 2. Set all desired flags to 1
-        sh.getRange(A1_DYNAMIC).setValue(1); 
-        sh.getRange(A1_STATIC).setValue(1); 
-        sh.getRange(A1_ESI).setValue(1); 
-        
-        // The script relies on the Sheet picking up the last write (set to 1) 
-        // after the script exits to trigger formula re-evaluation.
-    });
+  // 1. ScriptLock: Fast UI spam barrier (fails instantly if you double-click)
+  const scriptLock = LockService.getScriptLock();
+  if (!scriptLock.tryLock(2000)) {
+    SpreadsheetApp.getActiveSpreadsheet().toast("Process already running.", "UI Locked", 3);
+    return;
+  }
+
+  try {
+    const sh = sheet_();
+    
+    // 2. DocumentLock: Container safety, grabbed only for the exact write moment
+    const docLock = LockService.getDocumentLock();
+    if (!docLock.tryLock(10000)) {
+      throw new Error("Spreadsheet container is locked by a background process.");
+    }
+    
+    try {
+      // Critical Sheet Writes
+      sh.getRange(A1_ALL_RESET).setValues([[0, 0, 0]]);
+      SpreadsheetApp.flush();
+      Utilities.sleep(150);
+      sh.getRange(A1_DYNAMIC).setValue(1);
+      sh.getRange(A1_STATIC).setValue(1); 
+      sh.getRange(A1_ESI).setValue(1);
+    } finally {
+      docLock.releaseLock(); // Release container lock immediately after writing
+    }
+
+    SpreadsheetApp.getActiveSpreadsheet().toast("Flags successfully refreshed.", "Engine Room", 3);
+  } catch (e) {
+    console.error("Refresh failed: " + e.message);
+    SpreadsheetApp.getActiveSpreadsheet().toast("Error: " + e.message, "Failure", 5);
+  } finally {
+    scriptLock.releaseLock(); // Release script lock on exit
+  }
 }
 
 function refreshAllData() {
   withLock_(function () {
     resetFlags_();
     nudge_(A1_DYNAMIC);
-    nudge_(A1_STATIC); 
-    nudge_(A1_ESI); 
+    nudge_(A1_STATIC);
+    nudge_(A1_ESI);
   });
 }
 

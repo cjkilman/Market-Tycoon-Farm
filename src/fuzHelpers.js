@@ -88,7 +88,7 @@ function getMarketConfig(source, ss) {
 /**
  * Reads the 'Market_Control' table and returns a clean, structured array of market requests.
  * Uses a single-pass pre-allocated loop for high performance.
- * * @param {GoogleAppsScript.Spreadsheet.Spreadsheet} [ss] Optional spreadsheet context.
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet} [ss] Optional spreadsheet context.
  * @returns {Array<{type_id: number, market_type: string, market_id: number}>} Array of request objects.
  */
 function getMasterBatchFromControlTable(ss = null) {
@@ -104,8 +104,13 @@ function getMasterBatchFromControlTable(ss = null) {
       return [];
     }
 
-    const values = controlSheet.getRange(2, 1, lastRow - 1, 3).getValues();
-    const marketRequests = [];
+    // Only read the exact bounding box of the active data (3 columns)
+    const numDataRows = lastRow - 1;
+    const values = controlSheet.getRange(2, 1, numDataRows, 3).getValues();
+    
+    // OPTIMIZATION: Pre-allocate array memory to prevent V8 resizing overhead
+    const marketRequests = new Array(numDataRows);
+    let validCount = 0;
     
     for (let i = 0; i < values.length; i++) {
       const row = values[i];
@@ -115,20 +120,27 @@ function getMasterBatchFromControlTable(ss = null) {
       const mId = Number(row[2]);
       
       // Strict validation: Both must resolve to positive numbers.
-      // This automatically destroys #N/A, strings, spaces, and empty cells.
       if (tId > 0 && mId > 0) {
-        marketRequests.push({
+        marketRequests[validCount++] = {
           type_id: tId,
-          market_type: String(row[1]).trim(),
-          market_id: mId
-        });
+          market_type: String(row[1]).trim(), // REQUIRED: Fuz API uses 'market_type'
+          market_id: mId                      // REQUIRED: Fuz API uses 'market_id'
+        };
+      } else {
+        // NEW DEBUG LOG: Captures exactly what is failing the validation
+        console.warn(`MasterReader: Skipped row ${i + 2}. Raw TypeID: '${row[0]}', Raw MarketID: '${row[2]}'`);
       }
     }
 
-    console.log(`MasterReader: Loaded ${marketRequests.length} requests from Control Table.`);
+    // Trim the pre-allocated array down to only the valid rows we actually found
+    marketRequests.length = validCount;
+
+    const log = typeof LoggerEx !== 'undefined' ? LoggerEx.withTag('MasterReader') : console;
+    log.info(`MasterReader: Loaded ${marketRequests.length} valid requests from Control Table.`);
     return marketRequests;
 
   } catch (e) {
+    // Bubble this error up so the orchestrator's transient try/catch block can handle it
     console.error(`Failed to read from Control Table: ${e.message}`);
     throw e; 
   }

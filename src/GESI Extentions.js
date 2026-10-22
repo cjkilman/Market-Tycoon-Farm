@@ -234,32 +234,47 @@ function resetLootSnapshot() {
 
 /**
  * Master Sync Controller
- * Run this function on a single trigger (e.g., every 15-30 mins)
  */
 function TransactionsAndJournalSync(ss) {
   ss = ss || SpreadsheetApp.getActiveSpreadsheet();
-  
-  // Grab the buffer sheet exactly once
+
   const bufferSheet = ss.getSheetByName("_Internal_Ledger_Buffer");
   if (!bufferSheet) {
-    console.error("Critical: _Internal_Ledger_Buffer sheet is missing. Aborting sync.");
-    return;
+    console.error("Critical: _Internal_Ledger_Buffer sheet is missing.");
+    return true;
   }
 
   try {
-    // Pass bufferSheet down to the feeders
-    const txAdded = executeWithWaitLock(() => Feed_Transactions_To_Buffer(ss, bufferSheet), 'Feed_Transactions_To_Buffer', 300000);
-    const journalAdded = executeWithWaitLock(() => Feed_Journal_To_Buffer(ss, bufferSheet), 'Feed_Journal_To_Buffer', 300000);
+    // Let the wrappers do their job. The Feeders handle their own cache internally.
+    const txResult = executeWithWaitLock(() => Feed_Transactions_To_Buffer(ss, bufferSheet), 'Feed_Transactions_To_Buffer', 300000);
+    const journalResult = executeWithWaitLock(() => Feed_Journal_To_Buffer(ss, bufferSheet), 'Feed_Journal_To_Buffer', 300000);
 
-    // Pass bufferSheet down to the processor
-    if (txAdded || journalAdded) {
-      processInternalBuffer(ss, bufferSheet);
-    } else {
-      console.log("No new transactions or journal entries. Skipping buffer processing to save quota.");
+    // 1. Check for HARD FAILURES
+    if (txResult?.success !== true || journalResult?.success !== true) {
+      console.error("Ledger Sync gracefully deferred due to feeder error.");
+
+      if (txResult?.success !== true) {
+        console.error("[TXN Error]:", txResult?.error || "Lock Timeout / Unknown");
+      }
+      if (journalResult?.success !== true) {
+        console.error("[Journal Error]:", journalResult?.error || "Lock Timeout / Unknown");
+      }
+
+      return true;
     }
 
+    // 2. Check for ACTUAL DATA ADDED
+    if (txResult.rowsAdded > 0 || journalResult.rowsAdded > 0) {
+      processInternalBuffer(ss, bufferSheet);
+    } else {
+      console.log("No new transactions or journal entries.");
+    }
+
+    return true;
+
   } catch (e) {
-    console.warn("Sync deferred due to heavy traffic: " + e.message);
+    console.error("Ledger Sync fatal error:", e);
+    return true;
   }
 }
 
@@ -280,6 +295,8 @@ function Reset_Sync_Anchors() {
   console.log("Anchors set to 0. ESI Cache cleared. Maintenance Lock lifted. Run Master Sync now.");
 }
 
+
+
 function Feed_Journal_To_Buffer(ss, bufferSheet) {
   const log = LoggerEx.withTag('JOURNAL_FEEDER');
   const SCRIPT_PROP = PropertiesService.getScriptProperties();
@@ -289,7 +306,7 @@ function Feed_Journal_To_Buffer(ss, bufferSheet) {
   const storedExpires = Number(SCRIPT_PROP.getProperty(CACHE_KEY) || 0);
   if (Date.now() < storedExpires) {
     log.info("Within ESI cache window. Skipping fetch.");
-    return false;
+    return { success: true, rowsAdded: 0, error: null };
   }
 
   // Accept passed sheet, or fall back to finding it if run manually
@@ -297,13 +314,13 @@ function Feed_Journal_To_Buffer(ss, bufferSheet) {
   bufferSheet = bufferSheet || ss.getSheetByName("_Internal_Ledger_Buffer");
   if (!bufferSheet) {
     log.error("Missing _Internal_Ledger_Buffer sheet.");
-    return false;
+    return { success: false, rowsAdded: 0, error: "Missing _Internal_Ledger_Buffer sheet." };
   }
 
   // 1. Quota Circuit Breaker
   if (ESI.isLocked()) {
     log.error("Sync aborted: ESI Circuit Locked.");
-    return false;
+    return { success: false, rowsAdded: 0, error: "ESI Circuit Locked." };
   }
 
   const authToon = getCorpAuthChar(ss);
@@ -326,7 +343,7 @@ function Feed_Journal_To_Buffer(ss, bufferSheet) {
   // 3. Centralized Error Handling
   if (result.error) {
     log.error(`ESI Module Failure: ${result.error}`);
-    return false;
+    return { success: false, rowsAdded: 0, error: result.error };
   }
 
   // 4. Process Data
@@ -335,7 +352,7 @@ function Feed_Journal_To_Buffer(ss, bufferSheet) {
 
   if (newEntries.length === 0) {
     log.info("No new (valid) journal entries to buffer.");
-    return false;
+    return { success: true, rowsAdded: 0, error: null };
   }
 
   // 5. Sort and Map to Buffer Rows
@@ -356,33 +373,33 @@ function Feed_Journal_To_Buffer(ss, bufferSheet) {
   SCRIPT_PROP.setProperty(LAST_JOURNAL_KEY, String(newEntries[newEntries.length - 1].id));
 
   log.info(`Parked ${bufferRows.length} new valid journal entries in the Waiting Room.`);
-  return true;
+  return { success: true, rowsAdded: bufferRows.length, error: null };
 }
 
 function Feed_Transactions_To_Buffer(ss, bufferSheet) {
   const log = LoggerEx.withTag('TXN_FEEDER');
   const SCRIPT_PROP = PropertiesService.getScriptProperties();
   const LAST_TXN_KEY = 'CORP_LAST_TRANSACTION_ID';
-  const CACHE_KEY = 'EXP_CORP_TRANSACTIONS'; 
+  const CACHE_KEY = 'EXP_CORP_TRANSACTIONS';
 
   const storedExpires = Number(SCRIPT_PROP.getProperty(CACHE_KEY) || 0);
   if (Date.now() < storedExpires) {
     log.info("Within ESI cache window. Skipping fetch.");
-    return false;
+    return { success: true, rowsAdded: 0, error: null };
   }
-  
+
   // Accept passed sheet, or fall back
   ss = ss || SpreadsheetApp.getActiveSpreadsheet();
   bufferSheet = bufferSheet || ss.getSheetByName("_Internal_Ledger_Buffer");
   if (!bufferSheet) {
     log.error("Missing _Internal_Ledger_Buffer sheet.");
-    return false;
+    return { success: false, rowsAdded: 0, error: "Missing _Internal_Ledger_Buffer sheet." };
   }
 
   // Check circuit state before attempting network I/O
   if (ESI.isLocked()) {
     log.error("Sync aborted: ESI Circuit Locked.");
-    return false;
+    return { success: false, rowsAdded: 0, error: "ESI Circuit Locked." };
   }
 
   const authToon = getCorpAuthChar(ss);
@@ -407,7 +424,7 @@ function Feed_Transactions_To_Buffer(ss, bufferSheet) {
       SCRIPT_PROP.setProperty('DAILY_QUOTA_EXHAUSTED', 'true');
     }
     log.error(`ESI Module Failure: ${result.error}`);
-    return false;
+    return { success: false, rowsAdded: 0, error: result.error };
   }
 
   // Process data
@@ -416,7 +433,7 @@ function Feed_Transactions_To_Buffer(ss, bufferSheet) {
 
   if (newTxns.length === 0) {
     log.info("No new transactions to buffer.");
-    return false;
+    return { success: true, rowsAdded: 0, error: null };
   }
 
   newTxns.sort((a, b) => a.transaction_id - b.transaction_id);
@@ -434,7 +451,7 @@ function Feed_Transactions_To_Buffer(ss, bufferSheet) {
   SCRIPT_PROP.setProperty(LAST_TXN_KEY, String(newTxns[newTxns.length - 1].transaction_id));
 
   log.info(`Parked ${bufferRows.length} new transactions in the Waiting Room.`);
-  return true;
+  return { success: true, rowsAdded: bufferRows.length, error: null };
 }
 
 function processInternalBuffer(ss) {
@@ -453,10 +470,9 @@ function processInternalBuffer(ss) {
   // Single bulk read
   const rawRange = bufferSheet.getRange(2, 1, lastRow - 1, 3);
   const data = rawRange.getValues();
-  log.info(`Loaded ${data.length} raw rows from buffer.`);
 
   const pending = new Map();
-  const parsedRows = []; // OPTIMIZATION: Cache parsed JSON to prevent double-parsing
+  const parsedRows = [];
 
   // --- 1. SINGLE-PARSE & GROUPING PHASE ---
   for (let i = 0; i < data.length; i++) {
@@ -467,7 +483,7 @@ function processInternalBuffer(ss) {
     try {
       entry = JSON.parse(row[1]);
     } catch (e) {
-      continue; // Skip malformed cells
+      continue;
     }
     const d = entry.data;
 
@@ -486,18 +502,15 @@ function processInternalBuffer(ss) {
 
     if (!id) continue;
 
-    // Save to memory so the Garbage Collector doesn't have to parse it again
     parsedRows.push({ originalRow: row, id: id, d: d });
 
-    if (!pending.has(id)) pending.set(id, { tx: null, fees: 0, ts: entry.ts, journalFound: false, journalAmount: 0 });
+    if (!pending.has(id)) pending.set(id, { tx: null, journalFound: false, journalAmount: 0, ts: entry.ts });
     const record = pending.get(id);
 
     if (isTx) {
       record.tx = d;
     } else if (isJournal) {
-      if (['broker_fee', 'transaction_tax'].includes(d.ref_type)) {
-        record.fees += Math.abs(Number(d.amount || 0));
-      } else if (['market_transaction'].includes(d.ref_type)) {
+      if (['market_transaction'].includes(d.ref_type)) {
         record.journalFound = true;
         record.journalAmount = Number(d.amount || 0);
       }
@@ -509,50 +522,47 @@ function processInternalBuffer(ss) {
   const buys = [];
   const processedIds = new Set();
   const LEDGER_KEYS = ['date', 'type_id', 'source', 'contract_id', 'char'];
-  const ONE_HOUR = 60 * 60 * 1000;
+  const ONE_HOUR_MS = 60 * 60 * 1000;
+  const CURRENT_TIME = Date.now();
 
   pending.forEach((p, id) => {
     if (!p.tx) return;
 
-    let isCorpPurchase = false;
-    let isValidToProcess = false;
-    let finalUnitValue = Number(p.tx.unit_price);
+    const finalUnitValue = Number(p.tx.unit_price);
+    if (finalUnitValue <= 0) return;
 
-    // 1. If we have a verified journal entry, use it (The gold standard)
+    const cleanDate = String(p.tx.date).substring(0, 16).replace('T', ' ');
+    const ledgerObj = {
+      date: cleanDate,
+      type_id: p.tx.type_id,
+      qty: Number(p.tx.quantity),
+      unit_value_filled: finalUnitValue,
+      source: 'TRANSACTION',
+      contract_id: String(id),
+      char: "Corp Wallet"
+    };
+
+    // PATH A: Perfect Journal Match
     if (p.journalFound) {
-      isCorpPurchase = (p.journalAmount <= 0);
-      const perUnitFee = p.tx.quantity > 0 ? (p.fees / Number(p.tx.quantity)) : 0;
-      finalUnitValue = isCorpPurchase ? (Number(p.tx.unit_price) + perUnitFee) : (Number(p.tx.unit_price) - perUnitFee);
-      isValidToProcess = (finalUnitValue > 0); // GUARD: Never process 0 ISK rows
-
-    } else {
-      // 2. Fallback ONLY if journal is missing, but strictly respect ESI is_buy definition:
-      // p.tx.is_buy === true means BUY order (Acquisition / Material)
-      // p.tx.is_buy === false means SELL order (Sale / Revenue)
-      const txTime = new Date(p.tx.date).getTime();
-      
-      if ((Date.now() - txTime) > ONE_HOUR && Number(p.tx.unit_price) > 0) {
-        isCorpPurchase = (p.tx.is_buy === true); // FIXED: True = Buy, False = Sell
-        finalUnitValue = Number(p.tx.unit_price);
-        isValidToProcess = true;
-      }
-    }
-
-    if (isValidToProcess) {
-      const cleanDate = String(p.tx.date).substring(0, 16).replace('T', ' ');
-      const ledgerObj = {
-        date: cleanDate,
-        type_id: p.tx.type_id,
-        qty: isCorpPurchase ? p.tx.quantity : -p.tx.quantity,
-        unit_value_filled: finalUnitValue,
-        source: 'TRANSACTION',
-        contract_id: String(id),
-        char: "Corp Wallet"
-      };
-
+      const isCorpPurchase = (p.journalAmount <= 0);
       if (isCorpPurchase) buys.push(ledgerObj);
       else sells.push(ledgerObj);
+
       processedIds.add(String(id));
+    }
+    // PATH B: THE FALLBACK (Escrow / Aggregation bypass)
+    else {
+      // How long has this transaction been waiting in the buffer?
+      const timeWaiting = CURRENT_TIME - p.ts;
+
+      // If it's been waiting over an hour, the Journal entry isn't coming.
+      // Since sell orders don't use escrow, a missing journal entry on a buy book (is_buy === true) 
+      // means it was 100% funded by your market_escrow lockup.
+      if (timeWaiting > ONE_HOUR_MS && p.tx.is_buy === true) {
+        buys.push(ledgerObj);
+        processedIds.add(String(id));
+        // Optional: log.info(`Fallback triggered: Forced TX ${id} to Material Ledger.`);
+      }
     }
   });
 
@@ -568,21 +578,17 @@ function processInternalBuffer(ss) {
     const NOW = Date.now();
     const remainingRows = [];
 
-    // OPTIMIZATION: Loop over pre-parsed memory instead of re-parsing JSON
     for (let i = 0; i < parsedRows.length; i++) {
       const item = parsedRows[i];
-      
       if (item.d.date) {
         const eveTime = new Date(item.d.date).getTime();
-        if (!isNaN(eveTime) && (NOW - eveTime > MAX_AGE_MS)) continue; // Vaporize old orphans
+        if (!isNaN(eveTime) && (NOW - eveTime > MAX_AGE_MS)) continue;
       }
-      
       if (!processedIds.has(String(item.id))) {
         remainingRows.push(item.originalRow);
       }
     }
 
-    // OPTIMIZATION: Clear the whole block and paste the remaining array (no deleteRows!)
     rawRange.clearContent();
     if (remainingRows.length > 0) {
       bufferSheet.getRange(2, 1, remainingRows.length, 3).setValues(remainingRows);
@@ -595,31 +601,97 @@ function processInternalBuffer(ss) {
   }
 }
 
+function healNegativeQuantities(ss) {
+  ss = ss || SpreadsheetApp.getActiveSpreadsheet();
+  const sheetsToFix = ["Sales_Ledger"];
+  let totalHealed = 0;
+  let needsWakeUp = false;
+
+  try {
+    // 1. Use YOUR native anesthesia
+    if (typeof pauseSheet === 'function') needsWakeUp = pauseSheet(ss);
+
+    for (const sheetName of sheetsToFix) {
+      const sheet = ss.getSheetByName(sheetName);
+      if (!sheet) {
+        console.log(`Sheet ${sheetName} not found, skipping.`);
+        continue;
+      }
+
+      // Just grab the header row to find where 'qty' lives
+      const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
+      const qtyColIdx = headers.indexOf('qty') + 1; // +1 because getRange is 1-indexed
+
+      if (qtyColIdx === 0) {
+        console.log(`Column 'qty' not found in ${sheetName}, skipping.`);
+        continue;
+      }
+
+      const lastRow = sheet.getLastRow();
+      if (lastRow < 2) continue;
+
+      // 2. SURGICAL STRIKE: Grab ONLY the qty column data (row 2 down)
+      const qtyRange = sheet.getRange(2, qtyColIdx, lastRow - 1, 1);
+      const qtyValues = qtyRange.getValues();
+      let sheetHealedCount = 0;
+
+      for (let i = 0; i < qtyValues.length; i++) {
+        const rawQty = qtyValues[i][0];
+
+        if (typeof rawQty === 'number' && rawQty < 0) {
+          qtyValues[i][0] = Math.abs(rawQty);
+          sheetHealedCount++;
+        } else if (typeof rawQty === 'string' && String(rawQty).trim().startsWith('-')) {
+          const parsed = Number(String(rawQty).replace(/,/g, ''));
+          if (!isNaN(parsed) && parsed < 0) {
+            qtyValues[i][0] = Math.abs(parsed);
+            sheetHealedCount++;
+          }
+        }
+      }
+
+      // 3. Write ONLY the qty column back
+      if (sheetHealedCount > 0) {
+        qtyRange.setValues(qtyValues);
+        console.log(`Fixed ${sheetHealedCount} negative quantities in ${sheetName}.`);
+        totalHealed += sheetHealedCount;
+      } else {
+        console.log(`No negative quantities found in ${sheetName}.`);
+      }
+    }
+  } finally {
+    // 4. Safely wake the sheet up using your native function
+    if (needsWakeUp && typeof wakeUpSheet === 'function') wakeUpSheet(ss);
+  }
+
+  console.log(`[CLEANUP COMPLETE] Successfully converted ${totalHealed} negative entries to positive values.`);
+}
+
 function Surgical_Ledger_Fix() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const salesSheet = ss.getSheetByName("Sales_Ledger");
   const log = (typeof LoggerEx !== 'undefined') ? LoggerEx.withTag('SURGEON') : console;
-  
+
   log.info("Spinning up the hunter-killer script...");
 
   // 1. Fetch recent JOURNAL entries to find the 0-ISK Escrow anomalies
   const authToon = getCorpAuthChar(ss);
   const authClient = GESI.getClient(authToon);
   const service = ESI.forEndpoint(authClient, 'corporations_corporation_wallets_division_journal');
-  
+
   const result = service.get({ division: 3 });
   if (result.error) {
     log.error("ESI connection failed. Aborting surgery: " + result.error);
     return;
   }
-  
+
   // Find all market_transactions where amount is exactly 0 (Escrowed Buy Orders)
   const zeroIskPurchaseIds = new Set(
     result.data
       .filter(j => j.ref_type === 'market_transaction' && Number(j.amount || 0) === 0)
       .map(j => String(j.context_id))
   );
-  
+
   if (zeroIskPurchaseIds.size === 0) {
     log.info("Could not find any 0-ISK transactions in recent journal history. They might be too old to fetch.");
     return;
@@ -629,25 +701,25 @@ function Surgical_Ledger_Fix() {
   const data = salesSheet.getDataRange().getValues();
   const headers = data[0];
   const contractIdCol = headers.findIndex(h => String(h).trim() === "contract_id");
-  
+
   if (contractIdCol === -1) {
-     log.error("Could not find 'contract_id' column in Sales_Ledger.");
-     return;
+    log.error("Could not find 'contract_id' column in Sales_Ledger.");
+    return;
   }
-  
+
   let deletedCount = 0;
   for (let i = data.length - 1; i > 0; i--) {
     const rowId = String(data[i][contractIdCol]);
-    
+
     // If the Sales Ledger row ID matches a 0-ISK Purchase
     if (zeroIskPurchaseIds.has(rowId)) {
       salesSheet.deleteRow(i + 1);
       deletedCount++;
     }
   }
-  
+
   log.info(`Surgery complete. Vaporized ${deletedCount} misclassified Buy Orders from the Sales_Ledger.`);
-  
+
   // 3. Reset anchors so Master Sync processes them properly
   Reset_Sync_Anchors();
   log.info("Anchors reset. Run Master Sync to properly route them to the Material Ledger.");
@@ -735,7 +807,7 @@ function _getEsiCacheTTL(response) {
   return Math.max(0, Math.min(secondsLeft, 21600));
 }
 
-function _fetchCorpOrdersConcurrently(authName) {
+function _fetchCorpOrdersConcurrently(authName, force = false) {
   const log = LoggerEx ? LoggerEx.withTag('CORP_ORDERS') : console;
   const STANDARD_ORDER_HEADERS = [
     "duration", "escrow", "is_buy", "issued", "issued_by",
@@ -743,43 +815,50 @@ function _fetchCorpOrdersConcurrently(authName) {
     "region_id", "type_id", "volume_remain", "volume_total", "wallet_division"
   ];
 
-  // 1. Resolve Auth Client
-  const authClient = GESI.getClient(authName);
-  if (!authClient) {
-    const msg = `GESI client not found for token: '${authName}'`;
-    log.error(`[CRITICAL] ${msg}`);
-    return { status: "ERROR", message: msg, data: [STANDARD_ORDER_HEADERS] };
+  // --- 1. CHECK API LOCKOUT FIRST ---
+  if (typeof ESI !== 'undefined' && ESI.isLocked()) {
+    log.warn("Quota dead. ESI fetch aborted.");
+    return { status: "LOCKED", message: "ESI quota locked", data: null };
   }
 
-  // 2. Resolve Corp ID
+  // --- 2. INTERNAL EXPIRE FLAG CHECK ---
+  const props = PropertiesService.getScriptProperties();
+  const storedExpires = Number(props.getProperty('CORP_ORDERS_EXPIRES') || 0);
+
+  if (!force && Date.now() < storedExpires) {
+    log.info(`Corp Orders: Cache valid. Skipping ESI fetch. Next valid fetch after: ${new Date(storedExpires).toUTCString()}`);
+    return { status: "SKIPPED", message: "Cache valid, fetch skipped", data: null };
+  }
+
+  // 3. Resolve Auth Client & Corp ID
+  const authClient = GESI.getClient(authName);
+  if (!authClient) {
+    log.error(`[CRITICAL] GESI client not found for token: '${authName}'`);
+    return { status: "ERROR", message: "Client not found", data: [STANDARD_ORDER_HEADERS] };
+  }
+
   const charData = GESI.getCharacterData ? GESI.getCharacterData(authName) : null;
   const corpId = charData ? charData.corporation_id : null;
   if (!corpId) {
-    const msg = `Could not resolve Corporation ID for '${authName}'`;
-    log.error(`[ERROR] ${msg}`);
-    return { status: "ERROR", message: msg, data: [STANDARD_ORDER_HEADERS] };
+    log.error(`[ERROR] Could not resolve Corporation ID for '${authName}'`);
+    return { status: "ERROR", message: "Corp ID missing", data: [STANDARD_ORDER_HEADERS] };
   }
 
-  // 3. Execution (The fetch)
+  // 4. Execution (The fetch)
   const endpoint = ESI.forEndpoint(authClient, 'corporations_corporation_orders');
   const result = endpoint.get({ corporation_id: corpId });
 
-  // 4. Validate result
+  // 5. Validate result
   if (!result || result.error) {
     const msg = `Fetch failed: ${result ? result.error : "No result returned"}`;
     log.error(`[ERROR] ${msg}`);
     return { status: "ERROR", message: msg, data: [STANDARD_ORDER_HEADERS] };
   }
 
-  // --- 5. THE EXPIRE PROPERTY GATE ---
-  // Harvest the 'Expires' header from the ESI response and save it to Script Properties
-  const props = PropertiesService.getScriptProperties();
-  const headers = result.headers;
+  // --- 6. THE EXPIRE PROPERTY GATE ---
   let cacheExpiryStr = "Unknown";
-
-  if (headers) {
-    // ESI often sends this as lowercase 'expires', so check both
-    const expiresHeader = headers['Expires'] || headers['expires'];
+  if (result.headers) {
+    const expiresHeader = result.headers['Expires'] || result.headers['expires'];
     if (expiresHeader) {
       cacheExpiryStr = expiresHeader;
       props.setProperty('CORP_ORDERS_EXPIRES', new Date(expiresHeader).getTime().toString());
@@ -787,36 +866,30 @@ function _fetchCorpOrdersConcurrently(authName) {
     }
   }
 
-  // 6. Formatter
-  const formatRow = (obj) => {
-    return STANDARD_ORDER_HEADERS.map(key => {
-      const val = obj[key];
+  // --- 7. OPTIMIZED FORMATTER ---
+  const NUMERIC_KEYS = new Set(["price", "volume_remain", "volume_total", "type_id"]);
 
-      // Dates
-      if (key === "issued") return val ? new Date(val) : "";
+  const formatRow = (obj) => STANDARD_ORDER_HEADERS.map(key => {
+    const val = obj[key];
+    if (val === undefined || val === null) return "";
 
-      // Booleans - Return ACTUAL Boolean type, not a string
-      if (key === "is_buy") {
-        const buyFlag = obj.hasOwnProperty('is_buy_order') ? obj.is_buy_order : obj.is_buy;
-        return (buyFlag === true || buyFlag === 1 || String(buyFlag).toLowerCase() === "true");
-      }
+    if (key === "issued") return new Date(val);
 
-      // Numbers - Ensure they aren't being passed as strings if they are meant to be numeric
-      if (["price", "volume_remain", "volume_total", "location_id", "type_id"].includes(key)) {
-        return Number(val) || 0;
-      }
+    if (key === "is_buy") {
+      const buyFlag = obj.is_buy_order ?? obj.is_buy;
+      return (buyFlag === true || buyFlag === 1 || String(buyFlag).toLowerCase() === "true");
+    }
 
-      return val !== undefined ? val : "";
-    });
-  };
+    if (NUMERIC_KEYS.has(key)) return Number(val) || 0;
 
-  const finalData = [STANDARD_ORDER_HEADERS, ...result.data.map(formatRow)];
+    return val;
+  });
 
-  // 7. Successful Return
+  // 8. Successful Return
   return {
     status: "SUCCESS",
     message: `Fetched ${result.data.length} orders. Next expiry: ${cacheExpiryStr}`,
-    data: finalData
+    data: [STANDARD_ORDER_HEADERS, ...result.data.map(formatRow)]
   };
 }
 
@@ -1150,9 +1223,13 @@ function _charIdMap(ss) {
 
     if (rosterRes.error) throw new Error(rosterRes.error);
 
+    // Inside _charIdMap(ss)
     const memberIds = Array.isArray(rosterRes.data) ? rosterRes.data.filter(Number.isFinite) : [];
-    if (memberIds.length === 0) throw new Error("No ESI member IDs found.");
-
+    if (memberIds.length === 0) {
+      log.warn("No ESI member IDs found. Skipping universe_names post batch.");
+      _cachedCharIdMap = charIdMap;
+      return charIdMap; // Graceful exit instead of throwing
+    }
     // 2. Resolve Names via POST (WITH CHUNKING)
     const nameService = ESI.forEndpoint(authClient, 'universe_names');
     const CHUNK_SIZE = 1000;
@@ -1194,7 +1271,7 @@ function _charIdMap(ss) {
 //==========================================================================================
 
 // Normalize CONTRACT LIST results -> [{ ch, c }]
-function _normalizeCharContracts(res, names, idNameMap) { // NOTE: idNameMap is now required
+function _normalizeCharContracts(res, names, idNameMap) {
   const LOG = Logger;
   var tuples = [];
 
@@ -1203,50 +1280,25 @@ function _normalizeCharContracts(res, names, idNameMap) { // NOTE: idNameMap is 
     return tuples;
   }
 
-  LOG.log(`CHAR_NORM: Starting normalization for ${names.length} authenticated tokens.`);
-
-  // *** FIX 1: Per-Char Arrays (Primary GESI Output) ***
   if (Array.isArray(res[0]) && (res[0].length === 0 || (res[0].length > 0 && typeof res[0][0] === 'object'))) {
-    LOG.log('CHAR_NORM: Using Object Array Normalization Logic.');
     for (var a = 0; a < names.length; a++) {
       var arr = res[a] || [];
       var fetchingCharName = names[a] || '';
 
-      LOG.log(`CHAR_NORM: Processing token holder: ${fetchingCharName} (Found ${arr.length} contracts)`);
-
       for (var b = 0; b < arr.length; b++) {
         var cA = arr[b];
         if (!cA || typeof cA !== 'object') continue;
-        if (cA.for_corporation === true) {
-          continue;
-        }
-        // CRITICAL FIX: Ensure the ESI IDs are strings for lookup consistency
-        const acceptorId = String(cA.acceptor_id);
-        const issuerId = String(cA.issuer_id);
+        if (cA.for_corporation === true) continue;
 
-        // Default to the token holder's name (safety)
+        // FIX: The contract belongs to the token holder pulling the endpoint.
+        // Prevent other internal alts from stealing attribution.
         let chA = fetchingCharName;
 
-        // CRITICAL FIX: Prioritize attribution to the known ESI ID party
-        if (idNameMap[acceptorId]) {
-          // Priority 1: Contract is linked to an authenticated character via the Acceptor role.
-          chA = idNameMap[acceptorId];
-        } else if (idNameMap[issuerId]) {
-          // Priority 2: Linked via the Issuer role.
-          chA = idNameMap[issuerId];
-        }
-
-        // Final Push with the resolved name
-        LOG.log(`CHAR_NORM: Contract ID ${cA.contract_id}: Resolved to ${chA}. Issuer ESI: ${issuerId}. Acceptor ESI: ${acceptorId}.`);
         tuples.push({ ch: String(chA), c: cA });
       }
     }
     return tuples;
   }
-
-  // ... (The rest of the normalization logic should be reviewed but is not the source of the critical bug) ...
-
-  LOG.log(`CHAR_NORM: Finished normalization. Generated ${tuples.length} tuples.`);
   return tuples;
 }
 
@@ -1567,11 +1619,13 @@ function emergencyPropertyCleanup() {
 function runLootDeltaPhase(ss) {
   const log = LoggerEx.withTag('MASTER_SYNC');
   let lootData = null;
+
   try {
     log.info('Running _fetchProcessedLootData (External Data Sync)...');
     lootData = _fetchProcessedLootData();
   } catch (e) {
     log.error('_fetchProcessedLootData FAILED', e.message);
+    return false; // Tells the orchestrator to retry on next tick
   }
 
   try {
@@ -1579,73 +1633,69 @@ function runLootDeltaPhase(ss) {
       log.info('Executing loot delta calculation and import...');
       // Assumes _runLootDeltaImport no longer uses internal withSheetLock
       _runLootDeltaImport(ss, lootData, null, null, false);
+
+      log.info('Loot Delta Phase completed successfully.');
+      return true; // Tells the orchestrator to start the 60m cooldown
     } else {
       log.warn('Skipping loot delta import: Loot data could not be fetched/processed.');
+      return false; // Data missing/invalid, trigger a retry
     }
   } catch (e) {
     log.error('Loot Delta Phase FAILED', e.message);
+    return false; // Tells the orchestrator to retry on next tick
   }
 }
 
-/**
- * Resets the Contract Sync Anchor and Locks.
- * Forces the next 'runContractLedgerPhase' to re-scan ALL contracts
- * within the lookback window (e.g., 30 days) and re-process them.
- */
 function resetContractSync() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(5000)) {
-    Logger.log("⚠️ Reset failed: Script Lock busy. Try again.");
+    Logger.log("Reset failed: Script Lock busy. Try again.");
     return;
   }
 
   try {
     const SCRIPT_PROP = PropertiesService.getScriptProperties();
 
-    // Keys defined in GESI Extentions.js
-    const ANCHOR_KEY = 'lastProcessedContractId'; // PROP_KEY_LAST_CONTRACT_ID
-    const LEASE_KEY = 'contractJobLeaseUntil';    // PROP_KEY_CONTRACT_LEASE
-    const COGS_FLAG = 'cogsJobStep';              // PROP_KEY_COGS_STEP
-
-    // 1. Delete the Anchor (Forces re-scan of old contracts)
-    SCRIPT_PROP.deleteProperty(ANCHOR_KEY);
-
-    // 2. Clear Lease (Unblocks execution if stuck)
-    SCRIPT_PROP.deleteProperty(LEASE_KEY);
-
-    // 3. Clear COGS Flag (Resets finalizer state)
-    SCRIPT_PROP.deleteProperty(COGS_FLAG);
+    // 1. Clear Anchors, Leases, and State Flags
+    SCRIPT_PROP.deleteProperty('lastProcessedContractId');
+    SCRIPT_PROP.deleteProperty('contractJobLeaseUntil');
+    SCRIPT_PROP.deleteProperty('cogsJobStep');
     SCRIPT_PROP.deleteProperty('PROCESSED_CONTRACT_IDS');
 
-    // Add this inside your try block, before the releaseLock()
-    const sheetsToClear = [CONTRACTS_RAW_SHEET, CONTRACT_ITEMS_RAW_SHEET];
+    // 2. Clear All ESI Contract Cache Expirations so it forces a live fetch
+    SCRIPT_PROP.getKeys().forEach(k => {
+      if (k.startsWith('EXP_CONTRACTS_')) {
+        SCRIPT_PROP.deleteProperty(k);
+      }
+    });
+
+    // 3. Clear RAW Sheets
+    const sheetsToClear = ['Contracts (RAW)', 'Contract Items (RAW)'];
     sheetsToClear.forEach(name => {
       const sh = ss.getSheetByName(name);
       if (sh) {
         const lastRow = sh.getLastRow();
         if (lastRow > 1) {
           sh.getRange(2, 1, lastRow - 1, sh.getLastColumn()).clearContent();
-          Logger.log(`✅ Cleared data in ${name}`);
+          Logger.log("Cleared data in " + name);
         }
       }
     });
 
-    Logger.log("✅ Contract Sync Reset Complete.");
-    Logger.log("Next run will process ALL contracts in the lookback window.");
-
+    Logger.log("Contract Sync Reset Complete.");
     if (typeof SpreadsheetApp !== 'undefined') {
-      SpreadsheetApp.getUi().alert("Contract Sync Reset. The next run will be a full re-scan.");
+      SpreadsheetApp.getUi().alert("Contract Sync Reset. ESI caches cleared and anchor reset.");
     }
 
-
-
   } catch (e) {
-    Logger.log("❌ Error resetting contract sync: " + e.message);
+    Logger.log("Error resetting contract sync: " + e.message);
   } finally {
     lock.releaseLock();
   }
 }
+
+
 
 function getEndpointForContract(availability) {
   // If the contract is public, we use the specific endpoint 
@@ -1767,7 +1817,18 @@ function purgeContractsWithLedgeredStatus(ss) {
   }
 }
 
-function syncContracts(ss, charIdMap, forceRefresh = false) {
+function clearContractCache() {
+  const props = PropertiesService.getScriptProperties();
+  const keys = props.getKeys();
+  keys.forEach(k => {
+    if (k.startsWith('EXP_CONTRACTS_')) {
+      props.deleteProperty(k);
+    }
+  });
+  console.log("Contract ESI caches cleared.");
+}
+
+function syncContracts(ss, charIdMap, forceRefresh = false, holdAnesthesia = false) {
   const log = LoggerEx.withTag('GESI_CONTRACTS');
   const SCRIPT_PROP = PropertiesService.getScriptProperties();
 
@@ -1782,12 +1843,16 @@ function syncContracts(ss, charIdMap, forceRefresh = false) {
   const corpClient = GESI.getClient(authToon);
   const corpService = ESI.forEndpoint(corpClient, EP_LIST_CORP);
 
-  const LAST_CID = parseInt(SCRIPT_PROP.getProperty(PROP_KEY_LAST_CONTRACT_ID) || '0', 10);
-  let maxContractId = LAST_CID;
+  // --- THE FIX: Load the chunked State Tracker instead of LAST_CID ---
+  const contractStatesStr = typeof _getAndDechunk_Permanent === 'function' 
+    ? (_getAndDechunk_Permanent('CONTRACT_STATES') || '{}') 
+    : '{}';
+  let contractStates = {};
+  try { contractStates = JSON.parse(contractStatesStr); } catch(e) {}
 
   const n = (v) => Number(v) || 0;
   const s = (v) => String(v || '');
-  const NOW_MS = Date.now(); // Baseline for cache checks
+  const NOW_MS = Date.now();
 
   const hdrC = ["char", "contract_id", "type", "sync_status", "issuer_id", "acceptor_id", "date_issued", "date_expired", "price", "reward", "collateral", "volume", "title", "availability", "start_location_id", "end_location_id"];
   const hdrI = ["char", "contract_id", "type_id", "quantity", "is_included", "is_singleton", "runs", "me", "te"];
@@ -1802,13 +1867,12 @@ function syncContracts(ss, charIdMap, forceRefresh = false) {
 
   // --- PASS 1: DISCOVERY (PERSONAL CONTRACTS) ---
   allNames.forEach(charName => {
-    // 1. The Character Cache Gate
     const expKey = `EXP_CONTRACTS_CHAR_${charName}`;
     const storedExp = Number(SCRIPT_PROP.getProperty(expKey) || 0);
 
     if (!forceRefresh && NOW_MS < storedExp) {
       log.info(`[SKIP] ${charName}: Within ESI cache window.`);
-      return; // Skip to next character in the array
+      return;
     }
 
     const localCharClient = GESI.getClient(charName);
@@ -1824,7 +1888,6 @@ function syncContracts(ss, charIdMap, forceRefresh = false) {
       return;
     }
 
-    // 2. Set Expiry Cache
     if (result.headers) {
       const expHeader = result.headers['Expires'] || result.headers['expires'];
       if (expHeader) {
@@ -1852,7 +1915,6 @@ function syncContracts(ss, charIdMap, forceRefresh = false) {
     if (corpResult.error) {
       if (!corpResult.error.includes("404")) log.error(`[ESI_ERROR] Corp failed: ${corpResult.error}`);
     } else {
-      // Set Expiry Cache for Corp
       if (corpResult.headers) {
         const expHeader = corpResult.headers['Expires'] || corpResult.headers['expires'];
         if (expHeader) {
@@ -1869,17 +1931,22 @@ function syncContracts(ss, charIdMap, forceRefresh = false) {
     }
   }
 
-  // --- PASS 3: COMPILE ITEM REQUESTS (WITH TOXIC FILTER) ---
+  // --- PASS 3: COMPILE ITEM REQUESTS (GLOBAL CID LOCK) ---
   const itemRequests = [];
   const validTuples = [];
-  const seenCids = new Set();
   const toxicStatuses = ['deleted', 'expired', 'cancelled', 'rejected', 'failed'];
+  const processedCids = new Set(); 
 
   for (const tuple of allTuples) {
     const cid = _toIntOrNull(tuple.c.contract_id);
     const status = String(tuple.c.status || '').toLowerCase();
+    const assignedChar = _getAttributedChar(tuple, idNameMap);
 
-    if (!cid || seenCids.has(cid) || (LAST_CID > 0 && cid <= LAST_CID) || toxicStatuses.includes(status)) {
+    const cidStr = String(cid);
+    const prevStatus = contractStates[cidStr];
+
+    // THE FIX: Skip ONLY if the contract status hasn't changed since last run, or if it's toxic.
+    if (!cid || processedCids.has(cid) || prevStatus === status || toxicStatuses.includes(status)) {
       continue;
     }
 
@@ -1888,32 +1955,53 @@ function syncContracts(ss, charIdMap, forceRefresh = false) {
       cid: cid,
       char: tuple.isCorp ? authToon : tuple.ch,
       endpoint: endpoint,
-      attributedChar: _getAttributedChar(tuple, idNameMap)
+      attributedChar: assignedChar,
+      acceptor_id: tuple.c.acceptor_id
     });
 
     validTuples.push(tuple);
-    seenCids.add(cid);
-    if (cid > maxContractId) maxContractId = cid;
+    processedCids.add(cid); 
   }
 
-  // --- PASS 4: ITEM FETCHING (STATIC DATA, NO CACHE GATE NEEDED) ---
+  // --- PASS 4: ITEM FETCHING & STRICT STRING DATE FORMATTING ---
   const outC_Combined = [];
   const outI_Combined = [];
 
   validTuples.forEach(tuple => {
     const c = tuple.c;
+    
+    const rawDate = c.date_completed || c.dateCompleted || c.date_accepted || c.dateAccepted || c.date_issued || c.dateIssued;
+    let formattedDate = "";
+    if (rawDate) {
+      const parsed = new Date(rawDate);
+      if (!isNaN(parsed.getTime())) {
+        formattedDate = parsed.toISOString().substring(0, 19).replace('T', ' ');
+      }
+    }
+    
     outC_Combined.push([
       tuple.ch, n(c.contract_id), s(c.type), s(c.status), n(c.issuer_id), n(c.acceptor_id),
-      _isoDate(c.date_issued), _isoDate(c.date_expired), n(c.price), n(c.reward),
+      formattedDate, _isoDate(c.date_expired || c.dateExpired), n(c.price), n(c.reward),
       n(c.collateral), n(c.volume), s(c.title), s(c.availability), n(c.start_location_id), n(c.end_location_id)
     ]);
   });
 
   itemRequests.forEach(req => {
     log.info(`[FETCHING] CID ${req.cid} via ${req.endpoint} for ${req.attributedChar}`);
-    const specificClient = GESI.getClient(req.char);
-    const itemService = ESI.forEndpoint(specificClient, req.endpoint);
-    const res = itemService.get({ contract_id: req.cid });
+    let specificClient = GESI.getClient(req.char);
+    let itemService = ESI.forEndpoint(specificClient, req.endpoint);
+    
+    let res = itemService.get({ contract_id: req.cid, _cb: Date.now() + Math.random() });
+
+    if ((!res.data || res.data.length <= 1) && req.acceptor_id) {
+      const acceptorName = idNameMap[String(req.acceptor_id)];
+      if (acceptorName && acceptorName !== req.char) {
+        log.info(`[FALLBACK] Retrying CID ${req.cid} via Acceptor (${acceptorName}) for full item manifest.`);
+        specificClient = GESI.getClient(acceptorName);
+        itemService = ESI.forEndpoint(specificClient, req.endpoint);
+        res = itemService.get({ contract_id: req.cid });
+      }
+    }
 
     if (res.error && res.error.includes("404")) {
       log.info(`[EMPTY] CID ${req.cid} returned 404. Skipping.`);
@@ -1932,10 +2020,10 @@ function syncContracts(ss, charIdMap, forceRefresh = false) {
     }
   });
 
-  // --- PASS 5: SHEET WRITES (WITH ANESTHESIA) ---
+  // --- PASS 5: SHEET WRITES & STATE UPDATE ---
   let needsWakeUp = false;
   try {
-    if (typeof pauseSheet === 'function') needsWakeUp = pauseSheet(ss);
+    if (!holdAnesthesia && typeof pauseSheet === 'function') needsWakeUp = pauseSheet(ss);
 
     if (outC_Combined.length > 0) {
       _appendData_(getOrCreateSheet(ss, CONTRACTS_RAW_SHEET, hdrC), hdrC, outC_Combined);
@@ -1943,26 +2031,51 @@ function syncContracts(ss, charIdMap, forceRefresh = false) {
     if (outI_Combined.length > 0) {
       _appendData_(getOrCreateSheet(ss, CONTRACT_ITEMS_RAW_SHEET, hdrI), hdrI, outI_Combined);
     }
-
-    SCRIPT_PROP.setProperty(PROP_KEY_LAST_CONTRACT_ID, String(maxContractId));
+    
+    // SAVE STATES: Update dictionary with newly verified statuses
+    validTuples.forEach(t => {
+      if (t.c.contract_id) contractStates[String(t.c.contract_id)] = String(t.c.status).toLowerCase();
+    });
+    
+    // Keep only the 1500 newest active contracts to prevent property bloat
+    if (typeof _chunkAndPut_Permanent === 'function') {
+        const stateKeys = Object.keys(contractStates).sort((a,b) => Number(b) - Number(a));
+        const trimmedStates = {};
+        stateKeys.slice(0, 1500).forEach(k => trimmedStates[k] = contractStates[k]);
+        _chunkAndPut_Permanent('CONTRACT_STATES', JSON.stringify(trimmedStates));
+    }
+    
+    // Purge the old, broken anchor
+    SCRIPT_PROP.deleteProperty(PROP_KEY_LAST_CONTRACT_ID);
 
   } catch (e) {
     log.error('Failed to append raw contract data:', e.message);
   } finally {
-    if (needsWakeUp && typeof wakeUpSheet === 'function') wakeUpSheet(ss);
+    if (!holdAnesthesia && needsWakeUp && typeof wakeUpSheet === 'function') wakeUpSheet(ss);
   }
 
   return { contracts: outC_Combined.length, buyData: { contracts: outC_Combined, items: outI_Combined }, saleData: { contracts: [], items: [] } };
 }
 
+function _isoDate(d) {
+  if (!d) return ""; // Leave blank if ESI didn't provide a date
+  const validDate = new Date(d);
+  return !isNaN(validDate.getTime()) ? validDate : "";
+}
+
 function _getAttributedChar(tuple, idNameMap) {
-  const c = tuple.c;
-  const isInternalIssuer = idNameMap[String(c.issuer_id)];
-  const isInternalAcceptor = idNameMap[String(c.acceptor_id)];
-  const isCorpAcceptor = (c.availability === 'corporation');
-  return (isInternalIssuer && (isInternalAcceptor || isCorpAcceptor))
-    ? (isInternalAcceptor ? idNameMap[String(c.acceptor_id)] : idNameMap[String(c.issuer_id)])
-    : tuple.ch;
+  // Try to resolve the actual participant using the Corp Roster ID Map
+  if (idNameMap) {
+      let accId = String(tuple.c.acceptor_id || '');
+      let issId = String(tuple.c.issuer_id || '');
+      
+      // Prioritize the Acceptor, fallback to the Issuer
+      if (accId && idNameMap[accId]) return idNameMap[accId];
+      if (issId && idNameMap[issId]) return idNameMap[issId];
+  }
+  
+  // Ultimate Fallback
+  return tuple.ch;
 }
 
 function clearRawSheets(ss) {
@@ -1982,50 +2095,7 @@ function clearRawSheets(ss) {
   });
 }
 
-/**
- * Worker function that executes the expensive COGS allocation logic.
- * NOW CHECKS DEPENDENCIES: Loot, Journal, and Contracts must have run at least once.
- */
-function _runRebuildContractUnitCostsWorker() {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const SCRIPT_PROP = PropertiesService.getScriptProperties();
-  const funcName = '_runRebuildContractUnitCostsWorker';
 
-  const workerFunc = () => {
-    const log = LoggerEx.withTag('COGS_WORKER');
-
-    // Check against the exact keys the Orchestrator writes
-    const getTs = (jobName) => parseInt(SCRIPT_PROP.getProperty('LAST_RUN_' + jobName) || '0', 10);
-
-    const lastLoot = getTs('runLootDeltaPhase');
-    const lastJournal = getTs('TransactionsAndJournalSync');
-    const lastContracts = getTs('runContractLedgerPhase');
-
-    const now = Date.now();
-    const MAX_AGE_MS = 24 * 60 * 60 * 1000; // 24 Hours in milliseconds
-
-    const isStale = (ts) => ts === 0 || (now - ts > MAX_AGE_MS);
-
-    // Strict Freshness Dependency check
-    if (isStale(lastLoot) || isStale(lastJournal) || isStale(lastContracts)) {
-      log.warn('ABORTING COGS: Dependencies missing or too old (Stale Data).');
-      log.info(`Debug: LootStale=${isStale(lastLoot)}, JournalStale=${isStale(lastJournal)}, ContractsStale=${isStale(lastContracts)}`);
-      SCRIPT_PROP.deleteProperty('cogsJobStep');
-      return;
-    }
-
-    if (SCRIPT_PROP.getProperty('cogsJobStep') !== 'FINALIZING') {
-      log.warn('COGS worker called outside FINALIZING state. Aborting.');
-      return;
-    }
-
-    rebuildContractUnitCosts(ss);
-    SCRIPT_PROP.deleteProperty('cogsJobStep');
-    log.info('COGS Finalization complete.');
-  };
-
-  executeWithTryLock(workerFunc, funcName);
-}
 
 
 
@@ -2051,18 +2121,18 @@ function _routeContractsToLedger(ss, charIdMap, dataObj, isSale, holdAnesthesia)
 
   const LedgerAPI = ML.forSheet(targetSheetName, ss);
 
-  const hC_Names = ["char", "contract_id", "type", "status", "issuer_id", "acceptor_id", "date_issued", "date_expired", "price"];
+  const hC_Names = ["char", "contract_id", "type", "status", "issuer_id", "acceptor_id", "date_issued", "date_expired", "price", "reward"];
   const hI_Names = ["char", "contract_id", "type_id", "quantity", "is_included"];
 
   const ix = (arr, name) => arr.indexOf(name);
 
-  // --- FIX THIS LINE ---
   const colC = {
     char: ix(hC_Names, "char"),
     contract_id: ix(hC_Names, "contract_id"),
     date_issued: ix(hC_Names, "date_issued"),
     price: ix(hC_Names, "price"),
-    status: ix(hC_Names, "status") // ADD THIS
+    reward: ix(hC_Names, "reward"),
+    status: ix(hC_Names, "status")
   };
 
   const colI = { contract_id: ix(hI_Names, "contract_id"), type_id: ix(hI_Names, "type_id"), quantity: ix(hI_Names, "quantity"), is_included: ix(hI_Names, "is_included") };
@@ -2077,7 +2147,6 @@ function _routeContractsToLedger(ss, charIdMap, dataObj, isSale, holdAnesthesia)
     const cid = rowI[colI.contract_id];
     if (!cids.has(cid)) continue;
 
-    // Group identical items by Type ID using a Map
     if (!itemsByCid[cid]) itemsByCid[cid] = new Map();
 
     const tid = rowI[colI.type_id];
@@ -2086,10 +2155,8 @@ function _routeContractsToLedger(ss, charIdMap, dataObj, isSale, holdAnesthesia)
 
     const contractItems = itemsByCid[cid];
     if (contractItems.has(tid)) {
-      // UNSTACKED DETECTED: Sum quantities
       contractItems.get(tid).qty += qty;
     } else {
-      // FIRST SEEN
       contractItems.set(tid, {
         type_id: tid,
         qty: qty,
@@ -2104,14 +2171,22 @@ function _routeContractsToLedger(ss, charIdMap, dataObj, isSale, holdAnesthesia)
     const contractChar = String(rowC[colC.char] || "");
     const cid = String(rowC[colC.contract_id]);
 
+    const rawPrice = Number(rowC[colC.price]) || 0;
+    const rawReward = Number(rowC[colC.reward]) || 0;
+
+    // --- STRICT ZERO-VALUE FILTER: BYPASS ZERO-PRICE & ZERO-REWARD TRANSFERS ---
+    if (rawPrice === 0 && rawReward === 0) {
+      console.log(`[SKIPPED_ZERO_VALUE] Contract ${cid} has 0 price and 0 reward. Bypassing.`);
+      continue;
+    }
+    // --------------------------------------------------------------------------
 
     const status = String(rowC[colC.status] || "").toLowerCase();
     const toxicStatuses = ['deleted', 'expired', 'cancelled', 'rejected', 'failed'];
     if (toxicStatuses.includes(status)) {
       console.warn(`[REJECTED] Contract ${cid} (Status: ${status}) blocked from Ledger.`);
-      continue; // Immediately skip to the next contract
+      continue;
     }
-    // ---------------------------------
 
     if (!LOGGED_IN_CHARS.has(contractChar)) {
       console.warn(`[REJECTED] Contract ${cid}: Char '${contractChar}' not in active auth list.`);
@@ -2123,20 +2198,20 @@ function _routeContractsToLedger(ss, charIdMap, dataObj, isSale, holdAnesthesia)
       continue;
     }
 
-    // Convert the pre-stacked Map back to a clean array
     const items = Array.from(itemsByCid[cid].values());
-    const issued = rowC[colC.date_issued] ? _isoDate(rowC[colC.date_issued]) : "";
-    const rawPrice = Number(rowC[colC.price]) || 0;
+    
+    const rawRouterDate = rowC[colC.date_issued];
+    let issued = "";
+    if (rawRouterDate) {
+      const parsed = new Date(rawRouterDate);
+      if (!isNaN(parsed.getTime())) {
+        issued = parsed.toISOString().substring(0, 19).replace('T', ' ');
+      }
+    }
 
     for (const it of items) {
-      if (!it.is_included) {
-        console.warn(`[SKIPPED ITEM] Contract ${cid}, Item ${it.type_id}: is_included is false.`);
-        continue;
-      }
-      if (it.qty <= 0) {
-        console.warn(`[SKIPPED ITEM] Contract ${cid}, Item ${it.type_id}: qty ${it.qty} <= 0.`);
-        continue;
-      }
+      if (!it.is_included) continue;
+      if (it.qty <= 0) continue;
 
       let base_unit_cost = (items.length > 0 && it.qty > 0) ? (rawPrice / items.length) / it.qty : 0;
 
@@ -2158,7 +2233,6 @@ function _routeContractsToLedger(ss, charIdMap, dataObj, isSale, holdAnesthesia)
   if (!holdAnesthesia && typeof pauseSheet === 'function') needsWakeUp = pauseSheet(ss);
 
   try {
-
     const upsertResult = LedgerAPI.upsert(LEDGER_KEYS, outRows, true);
     const count = upsertResult.rows !== undefined ? upsertResult.rows : upsertResult;
 
@@ -2432,98 +2506,206 @@ function _buildContractPriceMap_(ss) {
 // ==========================================================================================
 
 
+/**
+ * Worker function that executes the expensive COGS allocation logic.
+ * NOW CHECKS DEPENDENCIES: Loot, Journal, and Contracts must have run at least once.
+ */
+function _runRebuildContractUnitCostsWorker() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const SCRIPT_PROP = PropertiesService.getScriptProperties();
+  const funcName = '_runRebuildContractUnitCostsWorker';
+
+  const workerFunc = () => {
+    const log = LoggerEx.withTag('COGS_WORKER');
+
+    // Check against the exact keys the Orchestrator writes
+    const getTs = (jobName) => parseInt(SCRIPT_PROP.getProperty('LAST_RUN_' + jobName) || '0', 10);
+
+    const lastLoot = getTs('runLootDeltaPhase');
+    const lastJournal = getTs('TransactionsAndJournalSync');
+    const lastContracts = getTs('runContractLedgerPhase');
+
+    const now = Date.now();
+    const MAX_AGE_MS = 24 * 60 * 60 * 1000; // 24 Hours in milliseconds
+
+    const isStale = (ts) => ts === 0 || (now - ts > MAX_AGE_MS);
+
+    // Strict Freshness Dependency check
+    if (isStale(lastLoot) || isStale(lastJournal) || isStale(lastContracts)) {
+      log.warn('ABORTING COGS: Dependencies missing or too old (Stale Data).');
+      log.info(`Debug: LootStale=${isStale(lastLoot)}, JournalStale=${isStale(lastJournal)}, ContractsStale=${isStale(lastContracts)}`);
+      SCRIPT_PROP.deleteProperty('cogsJobStep');
+      return;
+    }
+
+    if (SCRIPT_PROP.getProperty('cogsJobStep') !== 'FINALIZING') {
+      log.warn('COGS worker called outside FINALIZING state. Aborting.');
+      return;
+    }
+
+    // --- THE FIX: Build the price map before calling the allocator ---
+    const priceMap = _buildContractPriceMap_(ss);
+    rebuildContractUnitCosts(ss, null, priceMap, false);
+
+    SCRIPT_PROP.deleteProperty('cogsJobStep');
+    log.info('COGS Finalization complete.');
+  };
+
+  executeWithTryLock(workerFunc, funcName);
+}
+
+
 function rebuildContractUnitCosts(ss, items, priceMap, holdAnesthesia) {
   ss = ss || SpreadsheetApp.getActiveSpreadsheet();
   const log = LoggerEx.withTag('CONTRACT_UNIT_COST');
   const LEDGER_BUY_SHEET = 'Material_Ledger';
 
-  if (!items || items.length === 0) {
-    console.warn("No items provided to rebuildContractUnitCosts.");
-    return;
+  if (!priceMap) {
+    priceMap = _buildContractPriceMap_(ss);
   }
 
   const allocMode = String(_getNamedOr_('setting_contract_alloc_mode', 'REF')).toUpperCase();
   const bpcMap = _buildInternalBpcMap_(ss);
   const refMap = _buildRefPriceMap_(ss);
 
-  // NOTE: priceMap is now accepted as an argument, no need to rebuild it here.
-
-  const ci = _getData_(ss, 'Contract Items (RAW)');
-  if (!ci || ci.rows.length === 0) return 0;
-
   const itemsByCid = new Map();
   const allUniqueTids = new Set();
 
+  // --- HYBRID DATA SOURCE ROUTER ---
+  if (items && Array.isArray(items) && items.length > 0) {
+    // PATH A: Use in-memory items passed directly from the active sync
+    items.forEach(item => {
+      // Handle both positional arrays from syncContracts and flat objects
+      const cid = String(Array.isArray(item) ? item[1] : (item.contract_id || item.cid));
+      const tid = Number(Array.isArray(item) ? item[2] : (item.type_id || item.tid));
+      const qty = Number(Array.isArray(item) ? item[3] : (item.quantity || item.qty || 0));
+      const isIncluded = Array.isArray(item) ? (String(item[4]).toUpperCase() === 'TRUE') : (item.is_included === true || String(item.is_included).toUpperCase() === 'TRUE');
+      const isSingleton = Array.isArray(item) ? (String(item[5]).toUpperCase() === 'TRUE') : (item.is_singleton === true || String(item.is_singleton).toUpperCase() === 'TRUE');
+      const runs = Number(Array.isArray(item) ? item[6] : (item.runs || 0));
+      const me = Number(Array.isArray(item) ? item[7] : (item.me || 0));
+      const te = Number(Array.isArray(item) ? item[8] : (item.te || 0));
 
-  const { contract_id: hCid, type_id: hTid, quantity: hQty, is_included: hInc, runs: hRuns, me: hMe, te: hTe, sync_status: hStat } = ci.h;
+      if (isIncluded && qty > 0 && cid && tid > 0) {
+        if (!itemsByCid.has(cid)) itemsByCid.set(cid, new Map());
+        const contractItems = itemsByCid.get(cid);
 
-  // PASS 0: Grouping & Unique TID collection
-  // PASS 0: Grouping & Unique TID collection (WITH PRE-STACKING)
-  ci.rows.forEach(row => {
-    if (String(row[hStat]).toUpperCase() === 'LEDGERED') return;
+        if (contractItems.has(tid)) {
+          contractItems.get(tid).qty += qty;
+          if (isSingleton) contractItems.get(tid).is_singleton = true;
+        } else {
+          contractItems.set(tid, {
+            tid,
+            qty,
+            runs: runs,
+            me: me,
+            te: te,
+            is_singleton: isSingleton
+          });
+        }
 
-    const qty = Number(row[hQty] || 0);
-    if (String(row[hInc]).toUpperCase() === 'TRUE' && qty > 0) {
-      const cid = String(row[hCid]);
-      const tid = Number(row[hTid]);
-
-      // Use a Map instead of an Array to group identical items
-      if (!itemsByCid.has(cid)) itemsByCid.set(cid, new Map());
-
-      const contractItems = itemsByCid.get(cid);
-
-      if (contractItems.has(tid)) {
-        // UNSTACKED DETECTED: Safely sum the quantities
-        contractItems.get(tid).qty += qty;
-      } else {
-        // FIRST TIME SEEN: Add to map
-        contractItems.set(tid, {
-          tid,
-          qty,
-          runs: Number(row[hRuns] || 0),
-          me: Number(row[hMe] || 0),
-          te: Number(row[hTe] || 0)
-        });
+        if (!refMap.has(tid) && !bpcMap.has(tid)) {
+          allUniqueTids.add(tid);
+        }
       }
+    });
+  } else {
+    // PATH B: Fallback to reading the RAW sheet if no items were passed in memory (Background Worker)
+    const ci = _getData_(ss, 'Contract Items (RAW)');
+    if (!ci || ci.rows.length === 0) return 0;
 
-      if (!refMap.has(tid) && !bpcMap.has(tid)) {
-        allUniqueTids.add(tid);
+    const { contract_id: hCid, type_id: hTid, quantity: hQty, is_included: hInc, is_singleton: hSing, runs: hRuns, me: hMe, te: hTe, sync_status: hStat } = ci.h;
+
+    ci.rows.forEach(row => {
+      if (hStat !== undefined && String(row[hStat]).toUpperCase() === 'LEDGERED') return;
+
+      const qty = Number(row[hQty] || 0);
+      if (String(row[hInc]).toUpperCase() === 'TRUE' && qty > 0) {
+        const cid = String(row[hCid]);
+        const tid = Number(row[hTid]);
+        const isSingleton = String(row[hSing]).toUpperCase() === 'TRUE';
+
+        if (!itemsByCid.has(cid)) itemsByCid.set(cid, new Map());
+        const contractItems = itemsByCid.get(cid);
+
+        if (contractItems.has(tid)) {
+          contractItems.get(tid).qty += qty;
+          if (isSingleton) contractItems.get(tid).is_singleton = true;
+        } else {
+          contractItems.set(tid, {
+            tid,
+            qty,
+            runs: Number(row[hRuns] || 0),
+            me: Number(row[hMe] || 0),
+            te: Number(row[hTe] || 0),
+            is_singleton: isSingleton
+          });
+        }
+
+        if (!refMap.has(tid) && !bpcMap.has(tid)) {
+          allUniqueTids.add(tid);
+        }
       }
-    }
-  });
+    });
+  }
 
   if (itemsByCid.size === 0) {
-    log.info("No new unledgered items to process.");
+    log.info("No items to process.");
     return 0;
   }
 
   const fallbackMap = _getContractPricesCached(ss, Array.from(allUniqueTids));
   const outRows = [];
 
-  for (const [cid, itemMap] of itemsByCid.entries()) {
+ for (const [cid, itemMap] of itemsByCid.entries()) {
     const meta = priceMap.get(cid);
     if (!meta) continue;
 
-    // Convert the pre-stacked Map back to an array for the math logic
-    const items = Array.from(itemMap.values());
-
+    const itemsArr = Array.from(itemMap.values());
     const totalContractValue = meta.price + meta.collateral - meta.reward;
-    let totalReferenceValue = 0;
 
-    items.forEach(item => {
+    // --- BYPASS ZERO-VALUE CONTRACTS IN UNIT COST REBUILDER ---
+    if (totalContractValue <= 0) {
+      log.info(`[SKIPPED_ZERO_VALUE] Contract ${cid} has zero total value. Bypassing cost rebuild.`);
+      continue;
+    }
+    // -----------------------------------------------------------
+
+    let totalReferenceValue = 0;
+    let singletonTrashCount = 0;
+
+    itemsArr.forEach(item => {
       const internalVal = bpcMap.get(item.tid);
       const priceObj = refMap.get(item.tid) || fallbackMap.get(item.tid);
+      const baseMarketValue = internalVal || priceObj?.buy || 0;
 
-      item.resolvedPrice = internalVal || priceObj?.buy || 0;
-      totalReferenceValue += (item.resolvedPrice * item.qty);
+      const isBlueprint = (item.runs > 0 || item.me > 0 || item.te > 0);
+
+      // --- THE 5 MILLION ISK HEURISTIC ---
+      item.isDamagedTrash = (item.is_singleton && !isBlueprint && baseMarketValue < 5000000);
+
+      if (item.isDamagedTrash) {
+        item.resolvedPrice = 0;
+        singletonTrashCount += item.qty; // Account for stack size (1 ISK per unit)
+      } else {
+        item.resolvedPrice = baseMarketValue;
+        totalReferenceValue += (item.resolvedPrice * item.qty);
+      }
     });
 
-    const pricePerRefUnit = (totalReferenceValue > 0) ? (totalContractValue / totalReferenceValue) : 0;
-    const simpleVolumeSplit = (items.length > 0) ? (totalContractValue / items.length) : 0;
+    const adjustedContractValue = totalContractValue - singletonTrashCount;
+    const pricePerRefUnit = (totalReferenceValue > 0) ? (adjustedContractValue / totalReferenceValue) : 0;
+    const simpleVolumeSplit = (itemsArr.length > 0) ? (adjustedContractValue / itemsArr.length) : 0;
 
-    items.forEach(item => {
+   itemsArr.forEach(item => {
       let unitCost = 0;
-      if (allocMode === 'REF' && totalReferenceValue > 0 && item.resolvedPrice > 0) {
+
+      if (item.isDamagedTrash) {
+        unitCost = 1; // Assign nominal 1 ISK for the ledger
+      } else if (totalContractValue <= 0) {
+        // THE 0-ISK FIX: If it's a free internal transfer, inherit the current Blended Cost
+        // This prevents massive 0-ISK transfers from crashing the weighted averages
+        unitCost = item.resolvedPrice; 
+      } else if (allocMode === 'REF' && totalReferenceValue > 0 && item.resolvedPrice > 0) {
         unitCost = item.resolvedPrice * pricePerRefUnit;
       } else {
         unitCost = simpleVolumeSplit / item.qty;
@@ -2544,15 +2726,12 @@ function rebuildContractUnitCosts(ss, items, priceMap, holdAnesthesia) {
 
   if (outRows.length === 0) return 0;
 
-  // --- ADD THE HOLD LOGIC HERE ---
   let needsWakeUp = false;
   try {
-    // Only sleep if we aren't being held by the master controller
     if (!holdAnesthesia && typeof pauseSheet === 'function') needsWakeUp = pauseSheet(ss);
 
     const MaterialLedger = ML.forSheet(LEDGER_BUY_SHEET);
-
-    const result = MaterialLedger.upsert(LEDGER_KEYS, outRows, true);
+   const result = MaterialLedger.upsert(LEDGER_KEYS, outRows, holdAnesthesia, true)
 
     const appendedCount = result.appended || 0;
     const upsertedCount = result.upserted || 0;
@@ -2567,7 +2746,6 @@ function rebuildContractUnitCosts(ss, items, priceMap, holdAnesthesia) {
     log.error('rebuildContractUnitCosts WRITE FAILED', e.message);
     throw e;
   } finally {
-    // Only wake up if WE were the ones who put it to sleep
     if (!holdAnesthesia && needsWakeUp && typeof wakeUpSheet === 'function') wakeUpSheet(ss);
   }
 }
@@ -2623,24 +2801,26 @@ function _markContractsLedgered_(ss, processedIds) {
 }
 
 function runContractLedgerPhase(ss, startTime) {
-  // Fix: Assign Date.now() instead of subtracting
   startTime = startTime || Date.now();
   const log = LoggerEx.withTag('MASTER_SYNC');
   ss = ss || SpreadsheetApp.getActiveSpreadsheet();
 
-  // 1. Sync
-  const charIdMap = _charIdMap(ss);
-  const syncResult = syncContracts(ss, charIdMap);
+  // --- 1. START TRUE GLOBAL ANESTHESIA ---
+  let needsWakeUp = false;
+  if (typeof pauseSheet === 'function') needsWakeUp = pauseSheet(ss);
 
-  if (syncResult.contracts > 0) {
-    log.info(`Sync found ${syncResult.contracts} NEW contracts.`);
+  try {
+    const charIdMap = _charIdMap(ss);
+    
+    // Pass holdAnesthesia = true so syncContracts doesn't pulse
+    const syncResult = syncContracts(ss, charIdMap, false, true);
 
-    // --- START GLOBAL ANESTHESIA ---
-    let needsWakeUp = false;
-    if (typeof pauseSheet === 'function') needsWakeUp = pauseSheet(ss);
+    if (syncResult.contracts > 0) {
+      log.info(`Sync found ${syncResult.contracts} NEW contracts.`);
 
-    try {
-      // 2. Route Data
+     
+
+      // 2. Route Data (All intermediate summaries are skipped)
       if (syncResult.buyData.contracts.length > 0) {
         _routeContractsToLedger(ss, charIdMap, syncResult.buyData, false, true);
       }
@@ -2652,30 +2832,114 @@ function runContractLedgerPhase(ss, startTime) {
       const priceMap = _buildContractPriceMap_(ss);
       rebuildContractUnitCosts(ss, syncResult.buyData.items, priceMap, true);
 
-      // 4. Stamp
-      // const allIds = syncResult.buyData.contracts.map(c => String(c[1]));
-      // _markContractsLedgered_(ss, allIds);
-      // purgeContractsWithLedgeredStatus(ss);
       clearRawSheets(ss);
-    } finally {
-      // --- END GLOBAL ANESTHESIA ---
-      if (needsWakeUp && typeof wakeUpSheet === 'function') wakeUpSheet(ss);
+
+      // 4. EXPLICIT UNIFIED SUMMARY UPDATE
+      log.info("Triggering unified Blended Cost update...");
+      ML.forSheet('Material_Ledger', ss).updateBlendedSummary();
+      ML.forSheet('Sales_Ledger', ss).updateBlendedSummary();
     }
-  }
-
-  // 5. Purge (Logic check to ensure we don't timeout)
-  const isTimeRemaining = (Date.now() - startTime) < 280000;
-  if (isTimeRemaining) {
-
-  } else {
-    log.warn("Skipping purge: Execution time limit approaching.");
+  } finally {
+    // --- END TRUE GLOBAL ANESTHESIA ---
+    if (needsWakeUp && typeof wakeUpSheet === 'function') wakeUpSheet(ss);
   }
 }
 
+function trigger_runContractLedgerPhase() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const log = (typeof LoggerEx !== 'undefined') ? LoggerEx.withTag('TRIGGER') : console;
+  const SCRIPT_PROP = PropertiesService.getScriptProperties();
+  const LEASE_KEY = 'runContractLedgerPhase_LEASE';
+  const NOW_MS = Date.now();
+
+  const activeLease = parseInt(SCRIPT_PROP.getProperty(LEASE_KEY) || '0', 10);
+  if (activeLease > NOW_MS) {
+    log.warn("Skipping trigger_runContractLedgerPhase: Active lease already exists.");
+    return;
+  }
+
+  ss.toast("Attempting to secure lock...", "Contract Ledger", 3);
+
+  const success = executeWithTryLock(() => {
+    try {
+      SCRIPT_PROP.setProperty(LEASE_KEY, (Date.now() + 240000).toString());
+
+      ss.toast("Lock secured. Processing contracts...", "Contract Ledger", 5);
+      log.info("Manual trigger: runContractLedgerPhase started.");
+
+      runContractLedgerPhase(ss, NOW_MS);
+
+      SCRIPT_PROP.setProperty('LAST_RUN_runContractLedgerPhase', NOW_MS.toString());
+
+      log.info("Manual trigger: runContractLedgerPhase completed.");
+      ss.toast("Contract ledger updated successfully.", "Contract Ledger", 5);
+      return true;
+    } catch (e) {
+      log.error("Manual Contract Ledger failed: " + e.message);
+      ss.toast("Contract pipeline encountered an error. Check logs.", "Contract Ledger", 8);
+      return false;
+    } finally {
+      SCRIPT_PROP.deleteProperty(LEASE_KEY);
+    }
+  }, 'trigger_runContractLedgerPhase', 240000);
+
+  if (success === false) {
+    ss.toast("System is currently busy or in Maintenance mode. Try again in a moment.", "Pipeline Blocked", 8);
+  }
+}
+
+function debugContractItems() {
+  const authClient = GESI.getClient("Matrix Khamez"); // or Jason/Alec
+  const service = ESI.forEndpoint(authClient, 'characters_character_contracts_contract_items');
+  const res = service.get({ contract_id: 236225074 });
+  console.log(JSON.stringify(res.data, null, 2));
+}
 
 
+function fixBackdatedContract() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sh = ss.getSheetByName('Material_Ledger');
+  const data = sh.getDataRange().getValues();
+  
+  const h = data[0].map(h => String(h).trim().toLowerCase());
+  const dateCol = h.indexOf('date');
+  const cidCol = h.indexOf('contract_id');
+  
+  let updated = 0;
+  // Get today's timestamp formatted for the ledger
+  const today = new Date().toISOString().substring(0, 19).replace('T', ' '); 
 
-
-
-
-
+  for (let i = 1; i < data.length; i++) {
+    if (String(data[i][cidCol]) === '236024746') {
+      data[i][dateCol] = today; // Overwrite 9/13/2026 with today
+      updated++;
+    }
+  }
+  
+  sh.getDataRange().setValues(data);
+  console.log(`Updated ${updated} items for Matrix to today's date.`);
+}
+function wipeCorruptedCorpContracts() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sh = ss.getSheetByName('Material_Ledger');
+  const data = sh.getDataRange().getValues();
+  
+  const h = data[0].map(h => String(h).trim().toLowerCase());
+  const cidCol = h.indexOf('contract_id');
+  const charCol = h.indexOf('char');
+  
+  let deleted = 0;
+  // Loop backwards to safely delete rows
+  for (let i = data.length - 1; i > 0; i--) {
+    if (data[i][charCol] === 'Jason Kilman' && 
+       (String(data[i][cidCol]) === '236262227' || String(data[i][cidCol]) === '236225074')) {
+      sh.deleteRow(i + 1);
+      deleted++;
+    }
+  }
+  
+  console.log(`Wiped ${deleted} corrupted Jason Kilman rows.`);
+  
+  // Force the script to re-fetch them correctly
+  resetContractSync(); 
+}

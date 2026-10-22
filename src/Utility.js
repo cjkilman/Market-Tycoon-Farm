@@ -127,6 +127,48 @@ function executeBloatTrim() {
   console.log(`Your workbook should calculate significantly faster now.`);
 }
 
+function checkNetworkLock() {
+  // 1. Check ESI Status
+  if (typeof ESI !== 'undefined' && typeof ESI.getLockStatus === 'function') {
+    const esiStatus = ESI.getLockStatus();
+    if (esiStatus.locked) { // <--- Added the missing opening curly brace here
+      console.warn("Network Lock Active (ESI): " + esiStatus.type);
+      return esiStatus; 
+    }
+  }
+
+  // 2. Check Fuzzworks Status
+  if (typeof fuzAPI !== 'undefined' && typeof fuzAPI.isLocked === 'function') {
+    if (fuzAPI.isLocked()) {
+      console.warn("Network Lock Active: FUZZWORKS_QUOTA");
+      return { locked: true, type: 'FUZZWORKS_QUOTA' };
+    }
+  }
+
+  // 3. Coast is clear
+  return { locked: false, type: null };
+}
+
+function masterNetworkReset() {
+  console.log("Initiating Master Network Reset...");
+  
+  // 1. Reset ESI Locks
+  if (typeof ESI !== 'undefined' && typeof ESI.reset === 'function') {
+    ESI.reset();
+    } else {
+    console.warn("GESI/ESI reset function not found. Skipping ESI reset.");
+  }
+
+  // 2. Reset Fuzzworks Locks
+  if (typeof manual_FuzAPI_Reset === 'function') {
+    manual_FuzAPI_Reset();
+  } else {
+    console.warn("Fuzzworks reset function not found. Skipping Fuzzworks reset.");
+  }
+
+  console.log("Master Reset Complete. All ESI and Fuzzworks systems are cleared to fetch.");
+}
+
 /**
  * Maps Market Settings from the Location List sheet using a Named Range.
  * Bulletproof against row/column insertions.
@@ -715,11 +757,9 @@ function atomicSwapAndFlush(ss, targetName, tempName, repairMap = null, holdAnes
     }
 
     // 9. REWIRE NAMED RANGES (Optimized Local Cache + In-Place Update)
+    let updatedRangesCount = 0;
     if (repairMap) {
-      // 1. Fetch ALL named ranges in the document exactly once (1 API Call)
       const allNamedRanges = ss.getNamedRanges();
-
-      // 2. Build a local Javascript dictionary for instant, zero-latency lookups
       const nrCache = {};
       for (let i = 0; i < allNamedRanges.length; i++) {
         nrCache[allNamedRanges[i].getName()] = allNamedRanges[i];
@@ -729,7 +769,6 @@ function atomicSwapAndFlush(ss, targetName, tempName, repairMap = null, holdAnes
         if (!startPos) continue;
 
         try {
-          // Fall back to cached anchor to skip another getRange API call when possible
           const providedRange = (rangeName === firstRepairKey) ? anchorRange : finalSheet.getRange(startPos);
           const startRow = providedRange.getRow();
           const startCol = providedRange.getColumn();
@@ -744,12 +783,12 @@ function atomicSwapAndFlush(ss, targetName, tempName, repairMap = null, holdAnes
 
             const exactRange = finalSheet.getRange(startRow, startCol, exactNumRows, exactNumCols);
 
-            // 3. Instant local check bypasses the ss.getNamedRange() API call
             if (nrCache[rangeName]) {
               nrCache[rangeName].setRange(exactRange);
             } else {
-              ss.setNamedRange(rangeName, exactRange); // Only hits the server if creation is required
+              ss.setNamedRange(rangeName, exactRange);
             }
+            updatedRangesCount++;
           }
         } catch (e) {
           console.warn(`[AtomicSwap] Failed to update Named Range '${rangeName}': ${e.message}`);
@@ -757,13 +796,16 @@ function atomicSwapAndFlush(ss, targetName, tempName, repairMap = null, holdAnes
       }
     }
 
-
     // 10. CLEANUP Temp
     tempSheet.clearContents();
+
+    // FIXED: Explicit audit log confirming successful swap metrics
+    console.info(`[AtomicSwap] Successfully flushed & swapped '${tempName}' -> '${targetName}'. Rows: ${numRows}, Cols: ${numCols}, Named Ranges Updated: ${updatedRangesCount}`);
 
     return { success: true, errorMessage: null };
 
   } catch (e) {
+    console.error(`[AtomicSwap] Fatal error during swap of '${tempName}' -> '${targetName}': ${e.message}`);
     return { success: false, errorMessage: e.message };
   } finally {
     // 11. WAKE UP & RELEASE LOCK
@@ -852,9 +894,14 @@ function manualEmergencyReset() {
 
 function guardedSheetTransaction(fn, timeoutMs) {
   const lock = LockService.getDocumentLock();
+  let acquiredHere = false;
 
-  if (!lock.tryLock(timeoutMs || 5000)) {
-    return { success: false, error: "Lock Conflict: Script is currently busy." };
+  // If we don't already hold the lock in this execution context, try to acquire it
+  if (!lock.hasLock()) {
+    if (!lock.tryLock(timeoutMs || 5000)) {
+      return { success: false, error: "Lock Conflict: Script is currently busy." };
+    }
+    acquiredHere = true;
   }
 
   try {
@@ -862,7 +909,10 @@ function guardedSheetTransaction(fn, timeoutMs) {
   } catch (e) {
     return { success: false, error: e.message };
   } finally {
-    lock.releaseLock();
+    // Only release the lock if we were the ones who successfully acquired it in this block
+    if (acquiredHere) {
+      lock.releaseLock();
+    }
   }
 }
 

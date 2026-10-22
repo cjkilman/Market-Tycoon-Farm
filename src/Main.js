@@ -11,18 +11,19 @@ const SCRIPT_PROPS = PropertiesService.getScriptProperties();
 
 function GET_SDE_CONFIG() {
   return [
-    { name: "SDE_invTypes", file: "invTypes.csv", cols: ["typeID", "groupID", "typeName", "volume", "marketGroupID", "basePrice", "portionSize"] },
+    { name: "SDE_invTypes", file: "invTypes.csv", cols: ["typeID", "groupID", "typeName", "volume", "marketGroupID", "basePrice", "portionSize", "metaLevel"] },
     { name: "SDE_invGroups", file: "invGroups.csv", cols: null },
     { name: "SDE_invCategories", file: "invCategories.csv", cols: null },
     { name: "SDE_invMarketGroups", file: "invMarketGroups.csv", cols: null },
     { name: "SDE_staStations", file: "staStations.csv", cols: null },
     { name: "SDE_industryActivity", file: "industryActivity.csv", cols: null },
-    { name: "SDE_industryActivityMaterials", file: "industryActivityMaterials.csv", cols: null },
     { name: "SDE_industryActivityProducts", file: "industryActivityProducts.csv", cols: null },
+    { name: "SDE_industryActivityProbabilities", file: "industryActivityProbabilities.csv", cols: ["typeID", "activityID", "productTypeID", "probability"] },
+    { name: "SDE_invTypeMaterials", file: "invTypeMaterials.csv", cols: null },
     { name: "SDE_invTypeMaterials", file: "invTypeMaterials.csv", cols: null },
     { name: "SDE_Bonuses", file: "specializedReprocessingBonuses.csv", cols: null },
     { name: "SDE_SkillMap", file: "SDE_oreProcessingGroups.csv", cols: null },
-
+    { name: "SDE_invMetaTypes", file: "invMetaTypes.csv", cols: ["typeID", "metaGroupID", "parentTypeID"], cols: null },
     // --- THE APPS SCRIPT OVERHEAD HOOK ---
     // Links your new Python custom export module directly to your spreadsheet automation pipeline
     { name: "SDE_Encryptor_Matrix", file: "SDE_Encryptor_Matrix.csv", cols: ["typeID", "typeName", "probModifier", "runModifier", "meModifier", "teModifier"] }
@@ -42,38 +43,45 @@ function onOpen() {
   SpreadsheetApp.getUi()
     .createMenu('⚓ Engine Room')
     .addItem('🔄 Sync Restock & NeedToBuy', 'triggerRestockSync')
-    .addItem('🖨️ IMport Contracts Manually', 'runContractLedgerPhase')
+    .addItem('🖨️ Import Contracts Manually', 'trigger_runContractLedgerPhase')
     .addItem('♻️ Refresh Formula Flags', 'refreshData')
     .addSeparator()
-    .addItem('📥 Commit Reprocess to Ledger', 'reprocessItemsToLedger') // Added here for manual control
-    
+    .addItem('📥 Commit Reprocess to Ledger', 'trigger_reprocessItemsToLedger') // Added here for manual control
+
     .addSeparator()
     .addItem('📊 Update SDE Database', 'sde_job_START')
     .addItem('🛠️ Rebuild Control Sheet', 'updateControlSheet')
-    .addItem('Generate Projected Build Costs', 'runUnifiedTycoonPipeline')
+    .addItem('Generate Projected Build Costs', 'trigger_runUnifiedTycoonPipeline')
     .addToUi();
 }
 
 function updateControlSheet() {
-  const SCRIPT_PROP = PropertiesService.getScriptProperties();
-  const GLOBAL_STATE_KEY = 'GLOBAL_SYSTEM_STATE';
-
-  // 1. SAFETY CHECK
-  if (typeof isSdeJobRunning !== 'undefined' && isSdeJobRunning()) {
-    console.warn("updateControlSheet skipped: SDE Job is running.");
+  // 1. THE BOUNCER: STRICT SCRIPT LOCK
+  const scriptLock = LockService.getScriptLock();
+  if (!scriptLock.tryLock(30000)) {
+    console.warn("ABORT: updateControlSheet is already running. Bouncing overlapping trigger.");
     return;
   }
 
-  // 2. MAINTENANCE MODE & ANESTHESIA
-  SCRIPT_PROP.setProperty(GLOBAL_STATE_KEY, 'MAINTENANCE');
+  const SCRIPT_PROP = PropertiesService.getScriptProperties();
+  const GLOBAL_STATE_KEY = 'GLOBAL_SYSTEM_STATE';
   const ss = SpreadsheetApp.getActiveSpreadsheet();
-  ss.toast("Orchestrator Paused (Maintenance Mode)", "System Status");
-  console.log("System entered MAINTENANCE mode.");
-
-  // ANESTHESIA: Kill the formulas
-  if (typeof pauseSheet !== 'undefined') pauseSheet(ss);
 
   try {
+    // 2. SAFETY CHECK
+    if (typeof isSdeJobRunning !== 'undefined' && isSdeJobRunning()) {
+      console.warn("updateControlSheet skipped: SDE Job is running.");
+      return;
+    }
+
+    // 3. MAINTENANCE MODE & ANESTHESIA
+    SCRIPT_PROP.setProperty(GLOBAL_STATE_KEY, 'MAINTENANCE');
+    ss.toast("Orchestrator Paused (Maintenance Mode)", "System Status");
+    console.log("System entered MAINTENANCE mode.");
+
+    // ANESTHESIA: Kill the formulas
+    if (typeof pauseSheet !== 'undefined') pauseSheet(ss);
+
     // --- CONFIGURATION ---
     const CONFIG = {
       ITEM_SHEET_NAME: 'Item List',
@@ -93,7 +101,7 @@ function updateControlSheet() {
     if (!itemSheet || !locationSheet || !controlSheet) throw new Error("Missing required sheets.");
 
     // =================================================================
-    // 3. READ ITEMS (Upgraded: Name-Only & Blank Row Safe)
+    // 4. READ ITEMS (Upgraded: Name-Only & Blank Row Safe)
     // =================================================================
     const itemDataRaw = itemSheet.getDataRange().getValues();
     if (itemDataRaw.length < 2) throw new Error("Item sheet is empty.");
@@ -164,7 +172,7 @@ function updateControlSheet() {
     }
 
     // =================================================================
-    // 4. READ LOCATIONS
+    // 5. READ LOCATIONS
     // =================================================================
     const locDataRaw = locationSheet.getDataRange().getValues();
     const locHeaderRowIdx = 4; // Row 5
@@ -195,7 +203,7 @@ function updateControlSheet() {
     console.log(`Found ${locations.length} unique locations (Markets).`);
 
     // =================================================================
-    // 5. PREPARE DATA
+    // 6. PREPARE DATA
     // =================================================================
     const dedupedOutput = [];
     const timestamp = new Date().toISOString();
@@ -212,7 +220,7 @@ function updateControlSheet() {
     controlSheet.getRange(1, 1, 1, 4).setValues([['type_id', 'location_type', 'location_id', 'last_updated']]);
 
     // =================================================================
-    // 6. EXECUTE WRITE
+    // 7. EXECUTE WRITE
     // =================================================================
     const safeBatchWrite = (targetSheet, data, startRow, startCol) => {
       const SOFT_LIMIT_MS = 280000;
@@ -245,165 +253,147 @@ function updateControlSheet() {
 
   } catch (e) {
     console.error("Control Sheet Rebuild Failed: " + e.message);
-    SpreadsheetApp.getActiveSpreadsheet().toast("Rebuild Failed. See Logs.", "Error");
+    ss.toast("Rebuild Failed. See Logs.", "Error");
   } finally {
     // =================================================================
-    // 7. RESTORE ORCHESTRATOR & WAKE UP
+    // 8. RESTORE ORCHESTRATOR & WAKE UP & RELEASE LOCK
     // =================================================================
     if (typeof wakeUpSheet !== 'undefined') wakeUpSheet(ss);
     SCRIPT_PROP.setProperty(GLOBAL_STATE_KEY, 'RUNNING');
     console.log("System State restored to RUNNING.");
+
+    // Release the hard lock
+    scriptLock.releaseLock();
   }
 }
+
 function NUKE_AND_REFETCH() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const sheet = ss.getSheetByName("CorpOrdersCalc");
 
-  if (sheet) {
-    // 1. Completely wipe the sheet to eliminate any ghost data/mismatches
-    sheet.clearContents();
+  // 2. Re-run your loader with the forceRefresh flag enabled
+  NUKE_LOADING_ISSUES(true, ss);
 
-    // 2. Force the cache property to 0 so the next fetch ignores the ESI window
-    const props = PropertiesService.getScriptProperties();
-    props.setProperty('CORP_ORDERS_EXPIRES', '0');
-
-    // 3. Re-run your loader with the forceRefresh flag enabled
-    NUKE_LOADING_ISSUES(true);
-
-    console.log("Nuke and Refetch Complete. Sheet is clear and fresh data is incoming.");
-  } else {
-    console.error("Sheet 'CorpOrdersCalc' not found. Check your sheet name.");
-  }
+  console.log("Nuke and Refetch Complete. Fresh data is incoming.");
 }
 
 function NUKE_AND_CACHE() {
+
   const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const sheet = ss.getSheetByName("CorpOrdersCalc");
 
-  if (sheet) {
-    // 1. Completely wipe the sheet to eliminate any ghost data/mismatches
-    sheet.clearContents();
+  let status = executeWithTryLock(() => NUKE_LOADING_ISSUES(true, ss), "NUKE_LOADING_ISSUES", 10000);
 
-    // 2. Force the cache property to 0 so the next fetch ignores the ESI window
-    const props = PropertiesService.getScriptProperties();
-    props.setProperty('CORP_ORDERS_EXPIRES', '0');
-
-    // 3. Re-run your loader with the forceRefresh flag enabled
-    NUKE_LOADING_ISSUES(true);
-
-    console.log("Nuke and Refetch Complete. Sheet is clear and fresh data is incoming.");
+  if (status) {
+    console.log("Nuke and Cache Complete.");
   } else {
-    console.error("Sheet 'CorpOrdersCalc' not found. Check your sheet name.");
+    console.warn("Nuke and Cache skipped: Could not acquire lock or system is in maintenance.");
   }
 }
 
-
-
-function NUKE_LOADING_ISSUES(forceRefresh = false) {
-  // Fix the Event Object hijack: strict type check for boolean true
+function NUKE_LOADING_ISSUES(forceRefresh = false, providedSS = null) {
+  const d = new Date();
+  if (d.getUTCHours() === 11 && d.getUTCMinutes() < 16) {
+    console.log("[Maintenance] EVE Downtime active. Pausing cycle.");
+    return;
+  }
   const force = forceRefresh === true;
 
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  // --- 1. CHEAPEST CALLS FIRST (Zero Sheet Service Time) ---
   const props = PropertiesService.getScriptProperties();
-
-  if (ESI.isLocked()) {
-    LoggerEx.warn("Quota dead. Orchestrator idling.");
-    return;
-  }
-
-  // --- 1. THE EXPIRE PROPERTY GATE ---
-
   const storedExpires = Number(props.getProperty('CORP_ORDERS_EXPIRES') || 0);
-  console.log(`Current Time: ${Date.now()}`);
-  console.log(`Stored Expires: ${storedExpires}`);
-  console.log(`Is within window: ${Date.now() < storedExpires}`);
+
   if (!force && Date.now() < storedExpires) {
-    console.log("Corp Orders: Within ESI cache window. Skipping fetch.");
+    console.log("Corp Orders: Within 20m ESI cache window. Skipping fetch. (0 Sheet Quota Used)");
+    return true;
+  }
+
+  // --- 2. CHECK API LOCKOUT ---
+  const lockStatus = typeof checkNetworkLock === 'function' ? checkNetworkLock() : { locked: false, type: null };
+  if (lockStatus.locked) {
+    (LoggerEx?.error || console.error)(`KICKOFF ABORTED: ${lockStatus.type} limit is active. Run masterNetworkReset() to clear.`);
     return;
   }
 
+  // --- 3. WAKE THE BEAST / RESOLVE SPREADSHEET ---
+  console.log("Cache expired or forced. Resolving SpreadsheetService...");
 
+  let ss = providedSS;
+  if (!ss || typeof ss.getSheetByName !== 'function') {
+    ss = SpreadsheetApp.getActiveSpreadsheet();
+  }
 
   const authToon = getCorpAuthChar(ss);
   if (!authToon) {
     console.error("[ERROR] Could not find authorized character.");
-    return;
+    return false;
   }
 
   console.log(`Starting Precision Data Injection for ${authToon}...`);
 
-  // --- 2. THE FETCH & VALIDATION ---
+  // --- 4. THE FETCH & VALIDATION ---
   try {
-    const orderSheet = ss.getSheetByName("CorpOrdersCalc");
-    if (orderSheet) {
-      console.log("Igniting true concurrent fetch for Corp Orders...");
+    const fetchResponse = _fetchCorpOrdersConcurrently(authToon, force);
 
-      // Receive the new Object format
-      const fetchResponse = _fetchCorpOrdersConcurrently(authToon);
-      console.log(`Fetch Status: ${fetchResponse.status} - ${fetchResponse.message}`);
-
-      // Abort safely if fetch failed
-      if (fetchResponse.status !== "SUCCESS") {
-        console.warn("[WARN] Fetch did not succeed. Aborting injection to protect sheet data.");
-        return;
-      }
-
-      // Extract the fully pre-typed, header-included 2D array
-      const fullData = fetchResponse.data;
-
-      // Ensure we have at least the header row PLUS one row of data
-      if (fullData && fullData.length > 1) {
-
-        const numRows = fullData.length;
-        const numCols = fullData[0].length;
-
-        // --- 3. ENSURE SHEET CAPACITY ---
-        const maxRows = orderSheet.getMaxRows();
-        if (maxRows < numRows) {
-          orderSheet.insertRowsAfter(maxRows, numRows - maxRows);
-        }
-
-        // --- 4. ATOMIC CLEAR & INJECT ---
-        // Clear everything from Row 2 down to the bottom
-        orderSheet.getRange(2, 2, maxRows - 1, numCols).clearContent();
-
-        // Inject headers into Row 2, and data into Row 3+
-        const injectionTargetRange = orderSheet.getRange(2, 2, numRows, numCols);
-        injectionTargetRange.setValues(fullData);
-
-        // --- NEW: 4.5. TRIM EMPTY ROWS ---
-        // Calculate the exact last row where our new data ends (starts at Row 2, so 1 + numRows)
-        const lastDataRow = 1 + numRows;
-        const currentTotalRows = orderSheet.getMaxRows();
-
-        // If the sheet has more rows than we need, chop off the bottom
-        if (currentTotalRows > lastDataRow) {
-          orderSheet.deleteRows(lastDataRow + 1, currentTotalRows - lastDataRow);
-        }
-
-        // --- 5. UPDATE STABLE NAMED RANGE ---
-        const ORDERS_RANGE_NAME = "corp_unsorted_orders";
-        const existingNr = ss.getNamedRanges().find(nr => nr.getName() === ORDERS_RANGE_NAME);
-
-        // Set the Named Range to exactly match the injected block (Row 1 through End)
-        if (existingNr) {
-          existingNr.setRange(injectionTargetRange);
-        } else {
-          ss.setNamedRange(ORDERS_RANGE_NAME, injectionTargetRange);
-        }
-
-        console.log(`[SUCCESS] Wrote ${numRows - 1} data rows (plus headers). Updated Named Range '${ORDERS_RANGE_NAME}'.`);
-      } else {
-        console.warn("[WARN] Fetch returned zero data rows. Nuke aborted to prevent blanking sheet.");
-      }
-    } else {
-      console.error("[ERROR] 'CorpOrdersCalc' sheet not found.");
+    if (fetchResponse.status === "LOCKED") {
+      console.warn("Quota dead. Orchestrator idling.");
+      return false;
     }
+
+    if (fetchResponse.status === "SKIPPED") {
+      console.log("[INFO] Fetch bypassed by internal cache guard.");
+      return true;
+    }
+
+    if (fetchResponse.status !== "SUCCESS") {
+      console.warn(`[WARN] Fetch failed: ${fetchResponse.message}. Aborting injection.`);
+      return false;
+    }
+
+    const fullData = fetchResponse.data;
+
+    if (!fullData || fullData.length <= 1) {
+      console.warn("[WARN] Fetch returned zero data rows. Nuke aborted to prevent blanking sheet.");
+      return false;
+    }
+
+    const orderSheet = ss.getSheetByName("CorpOrdersCalc");
+    if (!orderSheet) {
+      console.error("[ERROR] 'CorpOrdersCalc' sheet missing.");
+      return false;
+    }
+
+    const numRows = fullData.length;
+    const numCols = fullData[0].length;
+    const currentMaxRows = orderSheet.getMaxRows();
+
+    // --- 5. MINIMAL GRID EXPANSION ---
+    if (currentMaxRows < numRows + 1) {
+      orderSheet.insertRowsAfter(currentMaxRows, (numRows + 5) - currentMaxRows);
+    }
+
+    // --- 6. ATOMIC SWAP ---
+    orderSheet.getRange(2, 2, currentMaxRows - 1, numCols).clearContent();
+
+    const targetRange = orderSheet.getRange(2, 2, numRows, numCols);
+    targetRange.setValues(fullData);
+
+    // --- 7. SAFE NAMED RANGE OVERWRITE ---
+    const rangeName = "corp_unsorted_orders";
+    const existingNr = ss.getNamedRanges().find(nr => nr.getName() === rangeName);
+
+    if (existingNr) {
+      existingNr.setRange(targetRange);
+    } else {
+      ss.setNamedRange(rangeName, targetRange);
+    }
+
+    console.log(`[SUCCESS] Wrote ${numRows - 1} data rows. Updated Named Range.`);
+    return true;
+
   } catch (e) {
     console.error("[ERROR] Corp Orders Injection Failed: " + e.message);
+    return false;
   }
 }
-
 
 /**
  * Generates List for Dumping Profitable Overstocks to Buy Orders
@@ -436,8 +426,8 @@ function generateDumpToBuyOrder(ss, fullData) {
   };
 
   // A9 sets the baseline floor for Bottom Buy price calculations
-  let filterMinMargin = parseMargin(sheet.getRange("A9").getValue(), 0.15); 
-  
+  let filterMinMargin = parseMargin(sheet.getRange("A9").getValue(), 0.15);
+
   // B9 sets the 30%+ high-margin target threshold for sweeping overstocks
   let filterMaxMargin = parseMargin(sheet.getRange("B9").getValue(), 0.30);
 
@@ -448,12 +438,15 @@ function generateDumpToBuyOrder(ss, fullData) {
 
   for (let i = 0; i < paramData.length; i++) {
     const label = String(paramData[i][0]).trim().toLowerCase();
-    
+
     if (label.includes("group slection") || label.includes("group selection")) {
       filterGroupName = String(paramData[i + 1][0] || "").toLowerCase().trim();
     }
-    else if (label.includes("full days target")) {
+    else if (label.includes("min days of inventory")) {
       hubDaysBuyTarget = parseFloat(paramData[i + 1][0]) || 7;
+    }
+    else if (label.includes("target days of inventory")) {
+      hubDaysBuyTarget = parseFloat(paramData[i + 1][0]) || 31;
     }
     else if (label.includes("liquidate stagnet") || label.includes("liquidate stagnant")) {
       const val = paramData[i + 1][0];
@@ -461,14 +454,15 @@ function generateDumpToBuyOrder(ss, fullData) {
     }
   }
 
-  // Fee + Tax overhead
+  // Fee + Tax overhead (Corrected subtraction multiplier for EVE mechanics)
   let fee = 0.01;
   let tax = 0.036;
   try {
     fee = ss.getRangeByName("FEE_RATE")?.getValue() || 0.01;
     tax = ss.getRangeByName("TAX_RATE")?.getValue() || 0.036;
-  } catch(e) {}
-  const rateMultiplier = (1 + Number(fee) + Number(tax));
+  } catch (e) { }
+  // IMMEDATE SELL TO BUY ORDER = NO BROKER FEE. TAX ONLY.
+  const netMultiplier = 1 - Number(tax);
 
   // --- 3. CORP SAFETY CHECK ---
   const activeCorpBuyOrders = new Set();
@@ -513,11 +507,11 @@ function generateDumpToBuyOrder(ss, fullData) {
     item: headers.indexOf("Item Name"),
     group: headers.indexOf("Group"),
     effCost: headers.indexOf("Effective Cost"),
+    effVelocity: headers.indexOf("Effective Daily Velocity (u/d)"),
     buildNow: headers.indexOf("Manufacturing Projected Unit Cost"),
     maxBuy: headers.indexOf("Hub Buy Price"),
     whQty: headers.indexOf("Warehouse Qty"),
     signal: headers.indexOf("Signal"),
-    hubVelocity: headers.indexOf("Hub Market Velocity (u/d)"),
     sales30d: headers.indexOf("30d Sales"),
     sales5d: headers.indexOf("5d Sales")
   };
@@ -538,24 +532,27 @@ function generateDumpToBuyOrder(ss, fullData) {
     const effCost = clean(r[col.effCost]);
     const buildNow = clean(r[col.buildNow]);
     const signal = String(r[col.signal] || "").toUpperCase();
-    const velocity = clean(r[col.hubVelocity]);
+    const velocity = clean(r[col.effVelocity]);
 
-    let realityFloor = (buildNow > 0) ? buildNow : (effCost > epsPrice ? effCost : 0);
+    // PATCHED: Custom Effective Cost (Tycoon Override) takes absolute priority over API projection
+    let realityFloor = (effCost > epsPrice) ? effCost : ((buildNow > 0) ? buildNow : 0);
 
     if (realityFloor === 0 || hubBuy < epsPrice) continue;
 
     // Bottom Buy calculates the price needed to hit your A9 baseline floor
     const bottomBuyPrice = realityFloor * (1 + filterMinMargin);
+    if (hubBuy < bottomBuyPrice && !liquidateStagnant) continue;
 
-    // REAL MARGIN: Pure tax-adjusted financial reality
-    const margin = ((hubBuy / rateMultiplier) - realityFloor) / realityFloor;
+    // PATCHED MARGIN: Pure tax-adjusted financial reality using the true net multiplier
+    const margin = ((hubBuy * netMultiplier) - realityFloor) / realityFloor;
 
     // --- FILTERING LOGIC ---
     let passesFilter = false;
     let trendOutput = signal || "-";
 
-    if (signal.includes("STAGNANT") && liquidateStagnant) {
-      if (margin >= 0) { 
+    const isStagnant = signal.includes("STAGNANT") || signal.includes("NO VOLUME");
+    if (isStagnant && liquidateStagnant) {
+      if (margin >= 0) {
         passesFilter = true;
         trendOutput = "STAGNANT (LIQUIDATING)";
       }
@@ -569,7 +566,15 @@ function generateDumpToBuyOrder(ss, fullData) {
     if (passesFilter && margin < 5.0) {
       const warehouseQty = clean(r[col.whQty]);
       const marketCap = Math.floor(velocity * hubDaysBuyTarget);
-      const dumpQty = (marketCap > 0) ? Math.min(warehouseQty, marketCap) : warehouseQty;
+
+      // VOLUME CAP FIX: Respect the cap, don't dump infinity items if velocity is 0
+      let dumpQty = 0;
+      if (marketCap > 0) {
+        dumpQty = Math.min(warehouseQty, marketCap);
+      } else if (isStagnant && liquidateStagnant) {
+        // Only bypass the volume cap for 0-velocity items if B28 is explicitly turned ON
+        dumpQty = warehouseQty;
+      };
 
       if (dumpQty > 0) {
         dumpResults.push([
@@ -592,7 +597,7 @@ function generateDumpToBuyOrder(ss, fullData) {
 
   const START_ROW = 5;
   const initialMaxRows = sheet.getMaxRows();
-  
+
   const neededRows = START_ROW + dumpResults.length - 1;
   if (neededRows > initialMaxRows) {
     sheet.insertRowsAfter(initialMaxRows, neededRows - initialMaxRows);
@@ -623,6 +628,8 @@ function _getColIndexMap(headers, names) {
   return map;
 }
 
+var overviewDataCache = null;
+
 /**
  * Get the OverviewData Table Range
  * @param {*} ss 
@@ -630,6 +637,7 @@ function _getColIndexMap(headers, names) {
  */
 const getOverviewData = (ss) => {
   if (!ss) ss = SpreadsheetApp.getActiveSpreadsheet();
+  if (overviewDataCache) return overviewDataCache;
   const dataSheet = ss.getSheetByName('MarketOverviewData');
   if (!dataSheet) return [];
 
@@ -641,39 +649,48 @@ const getOverviewData = (ss) => {
   if (numRows <= 0) return [];
 
   const numCols = dataSheet.getLastColumn() - startCol + 1;
-  return dataSheet.getRange(startRow, startCol, numRows, numCols).getValues();
+  overviewDataCache = dataSheet.getRange(startRow, startCol, numRows, numCols).getValues();
+  return overviewDataCache;
 };
 
 function triggerRestockSync() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
-  // Using CacheService for the sync flag is 10x faster than PropertiesService
-  const cache = CacheService.getScriptCache();
+  ss.toast("Attempting to secure lock...", "Engine Room", 3);
 
-  ss.toast("🚀 Nitro Sync: Ingesting RAM...", "Engine Room", 5);
+  const success = executeWithTryLock(() => {
+    const cache = CacheService.getScriptCache();
+    ss.toast("Nitro Sync: Ingesting RAM...", "Engine Room", 5);
 
-  try {
-    cache.put('MANUAL_SYNC_ACTIVE', 'TRUE', 300); // 5 min timeout
+    try {
+      cache.put('MANUAL_SYNC_ACTIVE', 'TRUE', 300); // 5 min timeout
 
-    // NITRO MOVE: Load memory once
-    const fullData = getOverviewData(ss);
+      // NITRO MOVE: Load memory once
+      const fullData = getOverviewData(ss);
 
-    // 1. DUMP ENGINE
-    const dumpedItems = generateDumpToBuyOrder(ss, fullData) || new Set();
+      // 1. DUMP ENGINE
+      const dumpedItems = generateDumpToBuyOrder(ss, fullData) || new Set();
 
-    // 2. BUY/RESTOCK ENGINES
-    generateNeedToBuyQuery(ss, fullData, dumpedItems);
-    generateRestockItemsOnHand(ss, fullData);
-    generatePVPTrap(ss, fullData);
+      // 2. BUY/RESTOCK ENGINES
+      generateNeedToBuyQuery(ss, fullData, dumpedItems);
+      generateRestockItemsOnHand(ss, fullData);
+      generatePVPTrap(ss, fullData);
 
-    // 3. CONSOLIDATION
-    generateConsolidatedRequirements(ss);
+      // 3. CONSOLIDATION
+      generateConsolidatedRequirements(ss);
 
-    ss.toast("✅ Sync Complete.", "Engine Room", 3);
-  } catch (e) {
-    console.error("CRITICAL FAILURE: " + e.toString() + "\nStack: " + e.stack);
-    ss.toast("❌ Sync failed: " + e.message, "Engine Room Error");
-  } finally {
-    cache.remove('MANUAL_SYNC_ACTIVE');
+      ss.toast("Sync Complete.", "Engine Room", 3);
+      return true;
+    } catch (e) {
+      console.error("CRITICAL FAILURE: " + e.toString() + "\nStack: " + e.stack);
+      ss.toast("Sync failed: " + e.message, "Engine Room Error");
+      return false;
+    } finally {
+      cache.remove('MANUAL_SYNC_ACTIVE');
+    }
+  }, 'triggerRestockSync', 30000);
+
+  if (success === false) {
+    ss.toast("System is currently busy or locked. Try again in a moment.", "Sync Blocked", 8);
   }
 }
 
@@ -753,7 +770,7 @@ function generatePVPTrap(ss, fullData) {
   // Settings Pull
   const bCol = sheet.getRange("A1:B45").getValues();
   const seedDays = clean(bCol[38][0]) || 4;
-  
+
   let minROI = clean(bCol[7][1]) || 0;
   if (minROI > 1) minROI /= 100;
 
@@ -809,7 +826,7 @@ function generatePVPTrap(ss, fullData) {
     const signal = String(r[col.signal] || "").toUpperCase();
     const isSpikeOrTrap = signal.includes("TRAP") || signal.includes("SURGE");
     const sellAction = String(r[col.sellAct] || "").toUpperCase();
-    
+
     const sales30 = (col.sales30d > -1) ? clean(r[col.sales30d]) : 1;
 
     // --- NOISE FILTER 1: Drop the Crashes & Dead-Cat Bounces ---
@@ -835,7 +852,7 @@ function generatePVPTrap(ss, fullData) {
 
     // --- MACD TRAP DEFENSE ---
     if (signal.includes("TRAP")) {
-      targetNeeded = velocity * 3; 
+      targetNeeded = velocity * 3;
       finalSellAction = "TRAP: FILL BUY (TRAP)";
     } else if (signal.includes("STAGNANT")) {
       finalSellAction = "TRAP: FILL BUY (STAGNANT)";
@@ -850,7 +867,7 @@ function generatePVPTrap(ss, fullData) {
 
     const hubSell = clean(r[col.hubSell]);
     const hubBuy = clean(r[col.hubBuy]);
-    
+
     // Fallback to mfgCost if effCost is 0
     const effCost = clean(r[col.effCost]);
     const mfgCost = clean(r[col.mfgCost]);
@@ -921,10 +938,10 @@ function generateNeedToBuyQuery(ss, fullData, dumpedItems = new Set()) {
 
   // 1. Headers
   sheet.getRange(4, 3, 1, 15)
-       .setValues([["Item Name", "Snag Qty", "Entry Cost", "Reprocessed Value", "Order Cost", "Unit Profit", "Total Profit", "My Market Qty", "Volume (30d)", "Signal", "Warehouse Qty", "Margin (Net)", "Buy Action", "Slots", "Runs"]])
-       .setFontWeight("bold")
-       .setBackground("#d1e7dd")
-       .setHorizontalAlignment("center");
+    .setValues([["Item Name", "Snag Qty", "Entry Cost", "Reprocessed Value", "Order Cost", "Unit Profit", "Total Profit", "My Market Qty", "Volume (30d)", "Signal", "Warehouse Qty", "Margin (Net)", "Buy Action", "Slots", "Runs"]])
+    .setFontWeight("bold")
+    .setBackground("#d1e7dd")
+    .setHorizontalAlignment("center");
 
   // 2. Setup Config & Rates
   const fee = Number(ss.getRangeByName("FEE_RATE")?.getValue()) || 0.01;
@@ -949,7 +966,7 @@ function generateNeedToBuyQuery(ss, fullData, dumpedItems = new Set()) {
   // Dynamic Column Mapping (O(1) lookups)
   const col = {};
   headers.forEach((h, i) => col[h] = i);
-  
+
   const cName = col["Item Name"];
   const cGroup = col["Group"];
   const cBuyQty = col["Quantity Left"];
@@ -974,7 +991,7 @@ function generateNeedToBuyQuery(ss, fullData, dumpedItems = new Set()) {
   for (let i = 0; i < marketRows.length; i++) {
     const row = marketRows[i];
     const name = String(row[cName] || "").trim();
-    
+
     // Gate 1: Name validation
     if (!name || dumpedItems.has(name) || !name.includes(' ')) continue;
 
@@ -989,7 +1006,7 @@ function generateNeedToBuyQuery(ss, fullData, dumpedItems = new Set()) {
     const whQty = parseNum(row[cWh]);
     const mktQty = parseNum(row[cBuyQty]) + parseNum(row[cSellQty]) + parseNum(row[cPending]);
     const currentStock = whQty + mktQty;
-    
+
     if (currentStock > Math.ceil(velocity * cfg.minDays)) continue;
 
     const restockNeed = Math.round(Math.ceil(velocity * cfg.targetDays) - currentStock);
@@ -1008,12 +1025,12 @@ function generateNeedToBuyQuery(ss, fullData, dumpedItems = new Set()) {
     const sales30 = cSales30 !== undefined ? (parseNum(row[cSales30]) || 1) : 1;
     const sales5 = cSales5 !== undefined ? (parseNum(row[cSales5]) || 1) : 1;
     const momentum = sales30 > 0 ? (sales5 / sales30) : 1;
-    
+
     let netMargin = rawMargin * momentum;
-    
+
     const signal = String(row[cSignal] || "").toUpperCase();
     const isTrap = signal.includes("TRAP");
-    
+
     if (isTrap || signal.includes("STAGNANT")) {
       netMargin *= 0.5;
     }
@@ -1037,7 +1054,7 @@ function generateNeedToBuyQuery(ss, fullData, dumpedItems = new Set()) {
 
   // Final Output Formatting
   results.sort((a, b) => b.profitKey - a.profitKey);
-  
+
   const outputLength = Math.min(results.length, cfg.limit);
   const output = new Array(outputLength);
   for (let i = 0; i < outputLength; i++) {
@@ -1045,11 +1062,11 @@ function generateNeedToBuyQuery(ss, fullData, dumpedItems = new Set()) {
   }
 
   const lastRow = Math.max(sheet.getLastRow(), 5);
-  
+
   if (lastRow >= 5) {
     sheet.getRange(5, 3, lastRow - 4, 15).clearContent();
   }
-  
+
   if (outputLength > 0) {
     sheet.getRange(5, 3, outputLength, 15).setValues(output);
   }
@@ -1084,7 +1101,7 @@ function generateRestockItemsOnHand(ss, fullData) {
   // READ METADATA 
   const bCol = sheet.getRange("A1:B45").getValues();
   const seedDays = clean(bCol[38][0]) || 4;
-  
+
   let minROI = clean(bCol[8][1]) || 0;
   if (minROI > 1) minROI /= 100; // Normalize percentage if string (e.g., 30 -> 0.30)
 
@@ -1146,7 +1163,7 @@ function generateRestockItemsOnHand(ss, fullData) {
     const signal = String(r[col.signal] || "").toUpperCase();
     const isSpikeOrTrap = signal.includes("TRAP") || signal.includes("SURGE");
     const sellAction = String(r[col.sellAct] || "").toUpperCase();
-    
+
     // Pull 30-day sales volume
     const sales30 = (col.sales30d > -1) ? clean(r[col.sales30d]) : 1;
 
@@ -1207,7 +1224,7 @@ function generateRestockItemsOnHand(ss, fullData) {
 
     let postPrice = 0;
     const hubSell = clean(r[col.hubSell]);
-    
+
     // REALITY CHECK: Effective vs Manufacturing Cost
     const effCost = clean(r[col.effCost]);
     const mfgCost = clean(r[col.mfgCost]);

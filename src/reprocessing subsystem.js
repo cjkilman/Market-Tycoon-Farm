@@ -13,80 +13,154 @@ function trigger_generateReprocessedValueTable() {
 
 
 
-/**
- * SDE MATERIAL ENGINE (The Pantry)
- * Key: Parent TypeID | Value: Array of { matID: number, qty: number }
- */
-function getSdeMaterialMap(ss) {
-  if (!ss) ss = SpreadsheetApp.getActiveSpreadsheet();
-  const sheet = ss.getSheetByName("SDE_invTypeMaterials");
-  if (!sheet) return new Map();
 
-  const data = sheet.getDataRange().getValues();
-  const materialMap = new Map();
-  // Skip headers if the first cell is a string
-  const startRow = (isNaN(data[0][0])) ? 1 : 0;
 
-  for (let i = startRow; i < data.length; i++) {
-    const parentId = Number(data[i][0]);
-    if (!parentId) continue;
 
-    if (!materialMap.has(parentId)) materialMap.set(parentId, []);
-    materialMap.get(parentId).push({
-      matID: Number(data[i][1]),
-      qty: Number(data[i][2])
-    });
-  }
-  return materialMap;
-}
 
 /**
- * UNIVERSAL TYPE ENGINE (The Pantry) - ALIGNED
+ * Loads the SDE Ore and Group Processing Skill Map
  */
-function getSdeTypeEngine(ss) {
+function getSdeSkillMap(ss) {
   if (!ss) ss = SpreadsheetApp.getActiveSpreadsheet();
-  const sheet = ss.getSheetByName("SDE_invTypes");
-  const byName = new Map();
-  const byId = new Map();
-  if (!sheet) return { byName, byId };
+  const skillMap = new Map();
+  const sheet = ss.getSheetByName("SDE_SkillMap");
+  if (!sheet) return skillMap;
 
-  const data = sheet.getDataRange().getValues();
-  if (data.length < 2) return { byName, byId }; // Empty sheet check
+  const lastRow = sheet.getLastRow();
+  const lastCol = sheet.getLastColumn();
+  if (lastRow < 2 || lastCol < 1) return skillMap;
 
-  const headers = data[0];
-  const idIdx = headers.indexOf('typeID');
-  const nameIdx = headers.indexOf('typeName');
-  const portionIdx = headers.indexOf('portionSize');
+  // Restrict fetch strictly to actual data bounds
+  const data = sheet.getRange(1, 1, lastRow, lastCol).getValues();
+  const headers = data[0].map(h => String(h).trim().toLowerCase());
+  
+  const groupIdx = headers.indexOf('groupid');
+  const skillIdx = headers.indexOf('skillname');
+  
+  const gIdx = groupIdx !== -1 ? groupIdx : 0;
+  const sIdx = skillIdx !== -1 ? skillIdx : 1;
 
-  // Safety check: if headers are completely missing, don't crash, just return empty maps
-  if (idIdx === -1) {
-    console.error("SDE_invTypes is missing the 'typeID' column header.");
-    return { byName, byId };
-  }
-
-  for (let i = 1; i < data.length; i++) {
+  for (let i = 1; i < lastRow; i++) {
     const row = data[i];
-    const id = Number(row[idIdx]);
+    const groupId = Number(row[gIdx]);
+    if (!groupId) continue; // Fast skip for empty rows
 
-    // Some older SDE formats might not have portionSize, safely default to 1
-    const rawPortion = portionIdx !== -1 ? Number(row[portionIdx]) : 1;
-    const portionSize = isNaN(rawPortion) || rawPortion === 0 ? 1 : rawPortion;
-
-    const typeName = nameIdx !== -1 ? String(row[nameIdx]).trim() : `Unknown Item (${id})`;
-
-    if (id > 0) {
-      // Changed keys to match the main engine expectations
-      const typeObj = { typeID: id, typeName: typeName, portionSize: portionSize };
-
-      byId.set(id, typeObj);
-      if (typeName !== "") byName.set(typeName.toLowerCase(), typeObj);
+    const skillName = String(row[sIdx] || '').trim().toLowerCase();
+    if (skillName) {
+      skillMap.set(groupId, skillName);
     }
   }
-  return { byName, byId };
+  return skillMap;
 }
 
 /**
- * REPROCESS CORE ENGINE (Raw Feed Execution - No Pre-stacking)
+ * Loads character skills into a Map for fast row-by-row lookup
+ */
+function getCharacterSkillMap(ss) {
+  if (!ss) ss = SpreadsheetApp.getActiveSpreadsheet();
+  const skillMap = new Map();
+  const charSheet = ss.getSheetByName("Character_Profile");
+  if (!charSheet) return skillMap;
+
+  const lastRow = charSheet.getLastRow();
+  if (lastRow < 2) return skillMap;
+
+  // Restrict fetch strictly to columns A through C (Skill Name, [unused], Multiplier)
+  const data = charSheet.getRange(1, 1, lastRow, 3).getValues();
+
+  for (let i = 1; i < lastRow; i++) {
+    const row = data[i];
+    const skillName = String(row[0] || '').trim().toLowerCase();
+    if (!skillName) continue; // Fast skip empty skill entries
+
+    const multiplier = parseFloat(row[2]);
+    if (!isNaN(multiplier)) {
+      skillMap.set(skillName, multiplier);
+    }
+  }
+  return skillMap;
+}
+
+/**
+ * REPROCESSING CONFIGURATION ENGINE (Driven by 'Reprocess Items' C3)
+ */
+function getReprocessingConfig(ss) {
+  if (!ss) ss = SpreadsheetApp.getActiveSpreadsheet();
+  const config = {
+    locationName: "Amarr VIII (NPC)",
+    baseYield: 0.50,
+    tax: 0.00,
+    scrapmetalMultiplier: 1.08 // Default fallback (Scrapmetal IV)
+  };
+
+  try {
+    // 1. Read Selected Location from 'Reprocess Items' cell C3
+    const reproSheet = ss.getSheetByName("Reprocess Items");
+    if (reproSheet) {
+      const selectedLocation = reproSheet.getRange("C3").getValue();
+      if (selectedLocation && String(selectedLocation).trim() !== "") {
+        config.locationName = String(selectedLocation).trim();
+      }
+    }
+
+    // 2. Fetch Character Skills from 'Character_Profile'
+    const charSheet = ss.getSheetByName("Character_Profile");
+    if (charSheet) {
+      const charData = charSheet.getDataRange().getValues();
+      for (let i = 1; i < charData.length; i++) {
+        if (String(charData[i][0]).trim() === "Scrapmetal Processing") {
+          const charMultiplier = parseFloat(charData[i][2]);
+          if (!isNaN(charMultiplier)) config.scrapmetalMultiplier = charMultiplier;
+          break;
+        }
+      }
+    }
+
+    // 3. Match Location against 'Structure_Settings' Lookup Table
+    const structSheet = ss.getSheetByName("Structure_Settings");
+    if (structSheet) {
+      const structData = structSheet.getDataRange().getValues();
+      const headers = structData[0].map(h => String(h).trim().toLowerCase());
+      
+      const locIdx = headers.indexOf('location nickname');
+      const yieldIdx = headers.indexOf('base yield');
+      const taxIdx = headers.indexOf('tax');
+
+      if (locIdx !== -1 && yieldIdx !== -1) {
+        for (let i = 1; i < structData.length; i++) {
+          const rowLoc = String(structData[i][locIdx]).trim();
+          if (rowLoc.toLowerCase() === config.locationName.toLowerCase()) {
+            
+            const yieldVal = parseFloat(structData[i][yieldIdx]);
+            if (!isNaN(yieldVal)) config.baseYield = yieldVal;
+
+            if (taxIdx !== -1 && structData[i][taxIdx] !== "") {
+              const taxStr = String(structData[i][taxIdx]).replace('%', '').trim();
+              const taxVal = parseFloat(taxStr) / 100;
+              if (!isNaN(taxVal)) config.tax = taxVal;
+            } else {
+              config.tax = 0.00; // Default to 0% if blank/NaN (like NPC stations)
+            }
+            break;
+          }
+        }
+      }
+    }
+
+    // 4. Calculate Final Efficiency
+    config.efficiency = config.baseYield * config.scrapmetalMultiplier * (1 - config.tax);
+
+  } catch (e) {
+    console.warn("Reprocessing Config fallback used due to error: " + e.message);
+    config.efficiency = 0.50 * 1.08 * 1.0; 
+  }
+
+  return config;
+}
+
+
+/**
+ * REPROCESS CORE ENGINE (Raw Feed Execution - Mixed Batch Ready)
  */
 function processReprocessingCore(ss, rawData, headerRow, options = {}) {
   const { 
@@ -108,7 +182,7 @@ function processReprocessingCore(ss, rawData, headerRow, options = {}) {
   }
 
   const materialMap = getSdeMaterialMap(ss);
-  const typeMap = getSdeTypeEngine(ss).byId;
+  const typeMap = getSdeTypeEngine(ss).byId; 
 
   const materialIdsToPrice = new Set();
   materialMap.forEach(matList => {
@@ -118,7 +192,10 @@ function processReprocessingCore(ss, rawData, headerRow, options = {}) {
   const mineralPriceMap = _getBlendedCostMap(ss, Array.from(materialIdsToPrice), true);
   const costMap = _getBlendedCostMap(ss, Array.from(materialMap.keys()), false);
 
-  const efficiency = 0.50 * (1 + (0.02 * 4)) * (1 - 0.00);
+  // --- 1. LOAD CONFIG & SKILL MAPS ONCE ---
+  const config = getReprocessingConfig(ss); // Gets baseYield and tax from C3
+  const sdeSkillMap = getSdeSkillMap(ss);   // Gets the SDE Group-to-Skill mapping
+  const charSkillMap = getCharacterSkillMap(ss); // Gets your Character's multipliers
 
   const masterAggregation = new Map();
   const detailedResults = [];
@@ -133,6 +210,7 @@ function processReprocessingCore(ss, rawData, headerRow, options = {}) {
 
     const typeInfo = typeMap.get(typeId) || {};
     const portionSize = typeInfo.portionSize || 1;
+    const groupID = typeInfo.groupID || 0; // Requires groupID from type engine
 
     // Evaluate each row's quantity directly against its portion size
     let batches = 0;
@@ -150,11 +228,22 @@ function processReprocessingCore(ss, rawData, headerRow, options = {}) {
     const materials = materialMap.get(typeId);
     if (!materials) continue;
 
+    // --- 2. ROW-BY-ROW SKILL EFFICIENCY MATH ---
+    // Look up the required skill from SDE_SkillMap, fallback to scrapmetal
+    const targetSkillName = sdeSkillMap.get(groupID) || 'scrapmetal processing';
+    
+    // Grab character multiplier, fallback to 1.08 if missing
+    const skillMultiplier = charSkillMap.get(targetSkillName) || charSkillMap.get('scrapmetal processing') || 1.08;
+    
+    // Calculate unique efficiency for this specific item row
+    const rowEfficiency = config.baseYield * skillMultiplier * (1 - config.tax);
+
     const costObj = costMap.get(typeId);
     const inputUnitCost = (costObj && typeof costObj.landed === 'number') ? costObj.landed : 0;
     const totalAcqCost = inputUnitCost > 0 ? inputUnitCost * (batches * portionSize) : -1;
 
-    const derivedYields = deriveEffectiveMaterialCosts(materials, efficiency, batches, mineralPriceMap, totalAcqCost / batches);
+    // --- 3. APPLY ROW EFFICIENCY ---
+    const derivedYields = deriveEffectiveMaterialCosts(materials, rowEfficiency, batches, mineralPriceMap, totalAcqCost / batches);
 
     const itemResult = {
       typeId: typeId,
@@ -180,6 +269,49 @@ function processReprocessingCore(ss, rawData, headerRow, options = {}) {
   LOG.info(`Processed raw rows. Skipped ${skippedIncomplete} items due to quantity being below portion size.`);
 
   return { masterAggregation, detailedResults };
+}
+
+function trigger_reprocessItemsToLedger() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const log = typeof LoggerEx !== 'undefined' ? LoggerEx.withTag('TRIGGER') : console;
+  const SCRIPT_PROP = PropertiesService.getScriptProperties();
+  const LEASE_KEY = 'reprocessItemsToLedger_LEASE';
+  const NOW_MS = Date.now();
+  
+  const activeLease = parseInt(SCRIPT_PROP.getProperty(LEASE_KEY) || '0', 10);
+  if (activeLease > NOW_MS) {
+    log.warn("Skipping trigger_reprocessItemsToLedger: Active lease already exists.");
+    return;
+  }
+  
+  ss.toast("Attempting to secure lock...", "Reprocess Ledger", 3);
+  
+  const success = executeWithTryLock(() => {
+    try {
+      SCRIPT_PROP.setProperty(LEASE_KEY, (Date.now() + 240000).toString());
+      
+      ss.toast("Lock secured. Reprocessing items...", "Reprocess Ledger", 5);
+      log.info("Manual trigger: reprocessItemsToLedger started.");
+      
+      reprocessItemsToLedger(ss);
+      
+      SCRIPT_PROP.setProperty('LAST_RUN_reprocessItemsToLedger', NOW_MS.toString());
+      
+      log.info("Manual trigger: reprocessItemsToLedger completed.");
+      ss.toast("Reprocess ledger updated successfully.", "Reprocess Ledger", 5);
+      return true;
+    } catch (e) {
+      log.error("Manual Reprocess Ledger failed: " + e.message);
+      ss.toast("Reprocess pipeline encountered an error. Check logs.", "Reprocess Ledger", 8);
+      return false;
+    } finally {
+      SCRIPT_PROP.deleteProperty(LEASE_KEY);
+    }
+  }, 'trigger_reprocessItemsToLedger', 240000);
+
+  if (success === false) {
+    ss.toast("System is currently busy or in Maintenance mode. Try again in a moment.", "Pipeline Blocked", 8);
+  }
 }
 
 /**
@@ -225,7 +357,9 @@ function reprocessItemsToLedger(ss) {
     });
 
     const result = ML.forSheet("Material_Ledger").upsert(['date', 'source', 'char', 'contract_id', 'type_id'], ledgerPayload);
-    LOG.info(`Aggregated reprocessing complete. Upserted ${result.rows} rows.`);
+    
+    // LOGGING BUG FIXED HERE:
+    LOG.info(`Aggregated reprocessing complete. Appended: ${result.appended || 0} | Updated: ${result.upserted || 0} rows.`);
   } else {
     LOG.info("No valid items to reprocess.");
   }
@@ -251,7 +385,6 @@ function generatePendingReprocessingYield(ss) {
     return;
   }
 
-  // Run through our flexible core engine with header at row 0 (or adjust if you have header rows)
   const headerRow = 0;
   const coreResult = processReprocessingCore(ss, rawData, headerRow, { onlyProcessValidBatches: false });
   const masterAggregation = coreResult.masterAggregation;
@@ -291,33 +424,43 @@ function generatePendingReprocessingYield(ss) {
 
   if (finalPayload.length > 1) {
     outSheet.getRange(1, 1, finalPayload.length, 5).setValues(finalPayload);
-    outSheet.getRange(2, 3, outputRows.length, 1).setNumberFormat("#,##0");
-    outSheet.getRange(2, 4, outputRows.length, 2).setNumberFormat("#,##0.00");
-    LOG.info(`Pending Reprocessing Yield updated with ${outputRows.length} materials.`);
+    
+    // --- NAMED RANGE & SHEET CLEANUP ---
+    const lastRow = finalPayload.length;
+    const maxRows = outSheet.getMaxRows();
+    if (maxRows > lastRow) outSheet.deleteRows(lastRow + 1, maxRows - lastRow);
+
+    const RANGE_NAME = "NR_PENDING_REPRO_YIELD";
+    const finalRange = outSheet.getRange(1, 1, lastRow, 5);
+    const existing = ss.getNamedRanges().find(r => r.getName() === RANGE_NAME);
+    
+    if (existing) {
+      existing.setRange(finalRange);
+    } else {
+      ss.setNamedRange(RANGE_NAME, finalRange);
+    }
+    // -----------------------------------
+
+    LOG.info(`Pending Reprocessing Yield updated with ${outputRows.length} materials. Range bound to ${RANGE_NAME}.`);
   } else {
     LOG.info("No materials generated from reprocessing bin.");
   }
 }
 
 /**
- * CALCULATE MELT VALUE (Asset Floor Logic)
+ * CALCULATE MELT VALUE (Asset Floor Logic - STACK LEVEL)
  * Logic: Calculates the total market ISK value of an item's reprocessed materials.
- * Handles EVE's "round down" yield mechanics and normalizes output to a single unit.
- *
- * @param {Array} materials - SDE material array [{matID, qty}, ...]
- * @param {number} efficiency - Net reprocessing yield (e.g., 0.5 * 1.69)
- * @param {number} batchCount - Processing multiplier (1 / portionSize)
- * @param {Map} priceMap - Reference prices for minerals (e.g., Amarr Buy)
- * @returns {Object} - {totalValue: number, yields: Array}
+ * Handles EVE's "round down" yield mechanics at the stack level.
  */
 function calculateMeltValue(materials, efficiency, batchCount, priceMap) {
   let totalValue = 0;
   const yieldDetails = [];
 
   materials.forEach(mat => {
-    // THE FIX: EVE floors the yield PER BATCH, discarding fractional dust, 
-    // BEFORE multiplying by the number of batches being melted.
-    const yieldQty = Math.floor(mat.qty * efficiency) * batchCount;
+    // THE FIX: EVE calculates the yield for the ENTIRE STACK before flooring.
+    // Our previous logic floored it per batch, causing us to lose decimal dust 
+    // on every single batch multiplier across large stacks.
+    const yieldQty = Math.floor(mat.qty * batchCount * efficiency);
 
     let unitPrice = priceMap.get(Number(mat.matID));
     if (!unitPrice || unitPrice <= 0) {
@@ -373,18 +516,121 @@ function deriveEffectiveMaterialCosts(materials, efficiency, batchCount, priceMa
   });
 }
 
-/**
- * REPROCESSED VALUE ENGINE - COMPLETE SDE COVERAGE (FIXED)
- */
+// --- REPROCESSING CACHE VARIABLES ---
+var _reproMaterialCache = null;
+var _reproTypeCache = null;
+
+function getSdeMaterialMap(ss) {
+  if (_reproMaterialCache) return _reproMaterialCache;
+  if (!ss) ss = SpreadsheetApp.getActiveSpreadsheet();
+  
+  const LOG = (typeof LoggerEx !== 'undefined') ? LoggerEx.withTag('ReproCache') : console;
+  const materialMap = new Map();
+
+  try {
+    const sheet = ss.getSheetByName('SDE_invTypeMaterials');
+    if (!sheet) {
+      LOG.error("Sheet 'SDE_invTypeMaterials' not found.");
+      return materialMap;
+    }
+
+    const lastRow = sheet.getLastRow();
+    if (lastRow < 2) return materialMap;
+
+    // Read locally in memory (bypasses REST API payload limits)
+    const data = sheet.getRange(1, 1, lastRow, 3).getValues();
+    const startRow = isNaN(Number(data[0][0])) ? 1 : 0;
+
+    for (let i = startRow; i < data.length; i++) {
+      const parentId = Number(data[i][0]);
+      if (!parentId) continue;
+
+      let materials = materialMap.get(parentId);
+      if (!materials) {
+        materials = [];
+        materialMap.set(parentId, materials);
+      }
+
+      materials.push({
+        matID: Number(data[i][1]),
+        qty: Number(data[i][2])
+      });
+    }
+
+    _reproMaterialCache = materialMap;
+    return materialMap;
+
+  } catch (e) {
+    LOG.error("Failed to load SDE_invTypeMaterials locally: " + e.message);
+    return materialMap;
+  }
+}
+
+function getSdeTypeEngine(ss) {
+  if (_reproTypeCache) return _reproTypeCache;
+  if (!ss) ss = SpreadsheetApp.getActiveSpreadsheet();
+  
+  const byName = new Map();
+  const byId = new Map();
+  const LOG = (typeof LoggerEx !== 'undefined') ? LoggerEx.withTag('ReproCache') : console;
+
+  try {
+    const sheet = ss.getSheetByName('SDE_invTypes');
+    if (!sheet) {
+      LOG.error("Sheet 'SDE_invTypes' not found.");
+      return { byName, byId };
+    }
+
+    const lastRow = sheet.getLastRow();
+    if (lastRow < 2) return { byName, byId };
+
+    const data = sheet.getDataRange().getValues();
+    const headers = data[0].map(h => String(h).trim().toLowerCase());
+    const idIdx = headers.indexOf('typeid');
+    if (idIdx === -1) return { byName, byId };
+
+    const nameIdx = headers.indexOf('typename');
+    const portionIdx = headers.indexOf('portionsize');
+    const groupIdx = headers.indexOf('groupid');
+
+    for (let i = 1; i < data.length; i++) {
+      const row = data[i];
+      const id = Number(row[idIdx]);
+      if (!id) continue;
+      
+      const groupID = groupIdx !== -1 ? Number(row[groupIdx]) || 0 : 0; 
+      const rawPortion = portionIdx !== -1 ? Number(row[portionIdx]) : 1;
+      const portionSize = isNaN(rawPortion) || rawPortion === 0 ? 1 : rawPortion;
+      const typeName = nameIdx !== -1 ? String(row[nameIdx]).trim() : `Unknown Item (${id})`;
+
+      const typeObj = { 
+        typeID: id, 
+        typeName: typeName, 
+        portionSize: portionSize,
+        groupID: groupID
+      };
+
+      byId.set(id, typeObj);
+      if (typeName !== "") byName.set(typeName.toLowerCase(), typeObj);
+    }
+
+    _reproTypeCache = { byName, byId };
+    return _reproTypeCache;
+
+  } catch (e) {
+    LOG.error("Failed to load SDE_invTypes locally: " + e.message);
+    return { byName, byId };
+  }
+}
+
 function generateReprocessedValueTable(ss) {
-  const start = new Date().getTime();
+  const start = Date.now();
   if (!ss) ss = SpreadsheetApp.getActiveSpreadsheet();
   const LOG = (typeof LoggerEx !== 'undefined') ? LoggerEx.withTag('ReproValue') : console;
 
-  // 1. MAPS & SDE DATA
-  const materialMap = getSdeMaterialMap(ss);
+  LOG.info("Starting ultra-fast reprocessed value table generation...");
 
-  // FIX: Safe fallback for type engine if it fails or is missing data
+  const materialMap = getSdeMaterialMap(ss);
   let typeMap = new Map();
   try {
     const typeEngine = getSdeTypeEngine(ss);
@@ -395,14 +641,18 @@ function generateReprocessedValueTable(ss) {
 
   const allProcessableIds = Array.from(materialMap.keys());
 
-  // 2. PRICING DATA
+  // 1. BULK COLLECT REQUIRED MATERIAL IDS
   const requiredMatIds = new Set();
-  allProcessableIds.forEach(id => {
-    const recipe = materialMap.get(id);
-    if (recipe) recipe.forEach(mat => requiredMatIds.add(Number(mat.matID)));
-  });
+  for (let i = 0, len = allProcessableIds.length; i < len; i++) {
+    const recipe = materialMap.get(allProcessableIds[i]);
+    if (recipe) {
+      for (let j = 0, rLen = recipe.length; j < rLen; j++) {
+        requiredMatIds.add(Number(recipe[j].matID));
+      }
+    }
+  }
 
-  // FIX: Safe fallbacks for cost maps so the script doesn't crash if prices are missing
+  // 2. BULK FETCH PRICING MAPS ONCE
   let mineralPriceMap = new Map();
   let costMap = new Map();
   try {
@@ -412,85 +662,90 @@ function generateReprocessedValueTable(ss) {
     LOG.warn("_getBlendedCostMap missing or failed. Defaulting prices to 0.");
   }
 
-  // To a dynamic check (Example for NPC Station with Scrapmetal IV and 0% Tax):
-  const isNpcStation = true; // You can pull this from your Location List
-  const scrapmetalLevel = 4;
-  const stationTax = 0.00;
+  const config = getReprocessingConfig(ss);
+  const efficiency = config.efficiency;
 
-  const efficiency = isNpcStation
-    ? (0.50 * (1 + (0.02 * scrapmetalLevel)) * (1 - stationTax))
-    : (0.50 * 1.69);
+  // 3. VECTORIZED IN-MEMORY MAPPING (O(N) single-pass)
+  const outputRows = [];
+  const now = new Date();
 
-  // 3. CORE CALCULATION
-  const outputRows = allProcessableIds.reduce((acc, tid) => {
+  for (let i = 0, len = allProcessableIds.length; i < len; i++) {
+    const tid = allProcessableIds[i];
     const materials = materialMap.get(tid);
-    // FIX: Fallback to an empty object if typeInfo is missing for this ID
     const typeInfo = typeMap.get(tid) || {};
 
-    // FIX: Removed strict dependency on typeInfo. If it has materials, calculate it!
-    if (materials) {
-      let meltValue = 0.0;
-      const portionSize = typeInfo.portionSize || typeInfo.portion || 1;
+    if (!materials) continue;
 
-      for (const mat of materials) {
-        const qtyPerUnit = (mat.qty * efficiency) / portionSize;
+    let meltValue = 0.0;
+    const portionSize = typeInfo.portionSize || typeInfo.portion || 1;
 
-        // FIX: Access the .raw or .landed property explicitly
-        const priceObj = mineralPriceMap.get(Number(mat.matID));
-        const price = (priceObj && typeof priceObj.raw === 'number') ? priceObj.raw : 0.0;
+    for (let j = 0, mLen = materials.length; j < mLen; j++) {
+      const mat = materials[j];
+      const qtyPerUnit = (mat.qty * efficiency) / portionSize;
+      const priceObj = mineralPriceMap.get(Number(mat.matID));
+      const price = (priceObj && typeof priceObj.raw === 'number') ? priceObj.raw : 0.0;
 
-        meltValue += (qtyPerUnit * price);
-      }
-
-      // Add this safety check before your acc.push
-      const marketCost = (typeof costMap.get(tid) === 'object') ? costMap.get(tid).raw : (costMap.get(tid) || 0.0);
-      const profit = meltValue - marketCost;
-      const margin = marketCost > 0 ? (profit / marketCost) : 0.0;
-
-      acc.push([
-        parseInt(tid),
-        typeInfo.typeName || `Unknown Item (${tid})`, // Show ID if name is unknown
-        parseFloat(marketCost),
-        parseFloat(meltValue),
-        parseFloat(profit),
-        parseFloat(margin),
-        new Date()
-      ]);
+      meltValue += (qtyPerUnit * price);
     }
-    return acc;
-  }, []);
 
-  // 4. WRITE & RANGE BINDING
-  const SHEET_NAME = "Reprocessed_Material_Values";
-  let outSheet = ss.getSheetByName(SHEET_NAME) || ss.insertSheet(SHEET_NAME);
+    const rawCostObj = costMap.get(tid);
+    const marketCost = (typeof rawCostObj === 'object' && rawCostObj !== null) ? (rawCostObj.raw || 0.0) : (Number(rawCostObj) || 0.0);
+    const profit = meltValue - marketCost;
+    const margin = marketCost > 0 ? (profit / marketCost) : 0.0;
+
+    outputRows.push([
+      parseInt(tid, 10),
+      typeInfo.typeName || `Unknown Item (${tid})`,
+      Number(marketCost.toFixed(2)),
+      Number(meltValue.toFixed(2)),
+      Number(profit.toFixed(2)),
+      Number(margin.toFixed(4)),
+      now
+    ]);
+  }
+
   if (outputRows.length === 0) {
     LOG.error("No items processed. Check if SDE_invTypeMaterials has data.");
     return;
   }
 
-  outSheet.clearContents();
-  const finalPayload = [["Type ID", "Item Name", "Market Cost", "Melt Value", "Profit", "Margin %", "Updated"], ...outputRows];
+  // 4. SORT IN MEMORY BY MARGIN % DESCENDING
+  outputRows.sort((a, b) => b[5] - a[5]);
 
-  outSheet.getRange(1, 1, finalPayload.length, 7).setValues(finalPayload);
+  const finalPayload = [
+    ["Type ID", "Item Name", "Market Cost", "Melt Value", "Profit", "Margin %", "Updated"],
+    ...outputRows
+  ];
 
-  // Clean up sheet length
-  const lastRow = outSheet.getLastRow();
-  const maxRows = outSheet.getMaxRows();
-  if (maxRows > lastRow) outSheet.deleteRows(lastRow + 1, maxRows - lastRow);
-
-  // Update Named Range
+  // 5. SURGICAL SHEET WRITE (THE FIX)
+  const SHEET_NAME = "Reprocessed_Material_Values";
   const RANGE_NAME = "NR_REPRO_VALUE_TABLE";
-  const finalRange = outSheet.getRange(1, 1, lastRow, 7);
-  const existing = ss.getNamedRanges().find(r => r.getName() === RANGE_NAME);
-  if (existing) existing.setRange(finalRange); else ss.setNamedRange(RANGE_NAME, finalRange);
+  let outSheet = ss.getSheetByName(SHEET_NAME) || ss.insertSheet(SHEET_NAME);
 
-  // BONUS: Format columns to make it look clean and sort by best Margin
-  if (lastRow > 1) {
-    outSheet.getRange(2, 3, lastRow - 1, 3).setNumberFormat("#,##0.00");
-    outSheet.getRange(2, 6, lastRow - 1, 1).setNumberFormat("0.00%");
-    finalRange.sort({ column: 6, ascending: false });
+  const payloadRows = finalPayload.length;
+  const payloadCols = finalPayload[0].length;
+  const currentRows = outSheet.getMaxRows();
+
+  // Resize canvas strictly to the payload size (prevents thrashing and bloat)
+  if (currentRows < payloadRows) {
+    outSheet.insertRowsAfter(currentRows, payloadRows - currentRows);
+  } else if (currentRows > payloadRows + 50) {
+    outSheet.deleteRows(payloadRows + 1, currentRows - payloadRows);
   }
 
-  LOG.info(`Done: ${outputRows.length} items processed from SDE.`);
+  // Atomic Overwrite. No clearContents() which triggers full sheet UI recalculations.
+  const targetRange = outSheet.getRange(1, 1, payloadRows, payloadCols);
+  targetRange.setValues(finalPayload);
+
+  // 6. SAFE NAMED RANGE ASSIGNMENT
+  const existingRange = ss.getNamedRanges().find(r => r.getName() === RANGE_NAME);
+  if (existingRange) {
+    existingRange.setRange(targetRange);
+  } else {
+    ss.setNamedRange(RANGE_NAME, targetRange);
+  }
+
+  const totalTimeSec = ((Date.now() - start) / 1000).toFixed(1);
+  LOG.info(`Done: ${outputRows.length} items processed and written in ${totalTimeSec}s.`);
 }
 
