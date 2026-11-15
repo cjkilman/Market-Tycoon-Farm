@@ -657,14 +657,16 @@ function executeWithWaitLock(funcToRun, functionName, timeoutMs = LOCK_WAIT_TIME
   }
 }
 
-/**
- * Manual Quota and Cooldown Reset Function.
- * Call this when the daily quota resets or you want to clear a failed-job cooldown.
- */
-
-
 function masterOrchestrator() {
-  const NOW_MS = new Date().getTime();
+  const now = new Date();
+  const NOW_MS = now.getTime();
+
+  // WIDENED BLACKOUT: Pause during EVE Downtime AND the 11:20 UTC Master Reset window (11:00 to 11:35 UTC)
+  if (now.getUTCHours() === 11 && now.getUTCMinutes() < 35) {
+    console.log("[Maintenance] EVE Downtime / Master Reset window active. Pausing cycle to protect quota.");
+    return;
+  }
+
   const SCRIPT_PROP = PropertiesService.getScriptProperties();
   const LOG = (typeof LoggerEx !== 'undefined') ? LoggerEx.withTag('ORCHESTRATOR') : console;
 
@@ -679,7 +681,6 @@ function masterOrchestrator() {
   }
 
   // --- 4. SMART NUDGE GATE: FINALIZER ---
-  // Using explicit strings just in case STATE_FLAGS is not loaded in this context
   if (marketDataStep === 'FINALIZING') {
     const leaseUntil = parseInt(SCRIPT_PROP.getProperty('marketDataJobLeaseUntil') || '0', 10);
 
@@ -1146,19 +1147,21 @@ function finalizeMarketDataUpdate(ss) {
 
   let needsWakeUp = false;
   try {
-
-
     const txn = guardedSheetTransaction(() => {
-      needsWakeUp = pauseSheet(ss);
+      needsWakeUp = pauseSheet(ss); // Anesthesia engaged
       return atomicSwapAndFlush(ss, 'Market_Data_Raw', 'Market_Data_Temp', { 'NR_MARKET_DATA': 'A1:I' }, true, false);
     }, 30000);
 
     if (txn?.success && txn?.state?.success) {
       SCRIPT_PROP.setProperty('MARKET_DATA_LAST_RUN_TS', Date.now().toString());
 
-      // Explicitly lock the Orchestrator out for the next 30 minutes
+      // FIX 1: Corrected multiplication syntax for 30-minute cooldown
       const cooldownLease = Date.now() + (30 * 60 * 1000);
       SCRIPT_PROP.setProperty('marketDataJobLeaseUntil', cooldownLease.toString());
+
+      // FIX 2: Immediately wipe step and clear triggers so orchestrator never sees a "stalled" job
+      SCRIPT_PROP.deleteProperty('marketDataJobStep');
+      deleteTriggersByName('finalizeMarketDataUpdate');
 
       _smartResetMarketDataJobState(null);
       scheduleOneTimeTrigger('runDeferredMarketSyncs', 60000, true);
@@ -1174,7 +1177,7 @@ function finalizeMarketDataUpdate(ss) {
     console.error("Fatal error in finalizeMarketDataUpdate: " + e.message);
     _smartResetMarketDataJobState(e);
   } finally {
-    // GUARANTEE system state is always restored to RUNNING
+    // GUARANTEE system state is always restored to RUNNING and Anesthesia is lifted
     SCRIPT_PROP.setProperty('GLOBAL_SYSTEM_STATE', 'RUNNING');
 
     if (needsWakeUp) {

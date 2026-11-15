@@ -77,61 +77,6 @@ function _getColIndexMap(headers, requiredHeaders) {
   return col;
 }
 
-function SNIPER_TRACE_CARGOHOLD_SIMPLE() {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const bpId = 1320; // Expanded Cargohold II Blueprint ID
-
-  // 1. Read SDE Materials directly from the sheet
-  const matSheet = ss.getSheetByName("SDE_industryActivityMaterials");
-  if (!matSheet) {
-    console.error("Sheet 'SDE_industryActivityMaterials' not found.");
-    return;
-  }
-
-  const matData = matSheet.getDataRange().getValues();
-  const matHeaders = matData[0].map(h => String(h).toLowerCase().trim());
-  const typeIdx = matHeaders.indexOf('typeid');
-  const actIdx = matHeaders.indexOf('activityid');
-  const matTypeIdx = matHeaders.indexOf('materialtypeid');
-  const qtyIdx = matHeaders.indexOf('quantity');
-
-  console.log(`\n========== SNIPER TRACE: Expanded Cargohold II (BP ID: ${bpId}) ==========`);
-  let totalMatCost = 0;
-
-  // 2. Read Blended Cost sheet directly
-  const costSheet = ss.getSheetByName("Blended_Cost");
-  const costMap = new Map();
-  if (costSheet && costSheet.getLastRow() >= 2) {
-    const costData = costSheet.getDataRange().getValues();
-    const cHeaders = costData[0].map(h => String(h).toLowerCase().trim());
-    const cIdIdx = cHeaders.indexOf('type_id');
-    const cValIdx = cHeaders.findIndex(h => h.includes('weighted') || h.includes('5d') || h.includes('7d') || h.includes('cost'));
-
-    for (let i = 1; i < costData.length; i++) {
-      const tid = Number(costData[i][cIdIdx]);
-      const cost = Number(costData[i][cValIdx]) || 0;
-      if (tid > 0 && cost > 0) costMap.set(tid, cost);
-    }
-  }
-
-  // 3. Loop through materials for Activity 1 (Manufacturing)
-  for (let i = 1; i < matData.length; i++) {
-    const row = matData[i];
-    if (Number(row[typeIdx]) === bpId && Number(row[actIdx]) === 1) {
-      const matId = Number(row[matTypeIdx]);
-      const qty = Number(row[qtyIdx]);
-      const unitPrice = costMap.get(matId) || 0;
-      const lineCost = qty * unitPrice;
-      totalMatCost += lineCost;
-
-      console.log(` - Material ID: ${matId} | Qty: ${qty} | Unit Price: ${unitPrice.toLocaleString()} ISK | Line Cost: ${lineCost.toLocaleString()} ISK`);
-    }
-  }
-
-  console.log(`\nTotal Base Material Cost per Run: ${totalMatCost.toLocaleString()} ISK`);
-  console.log(`=================================================================\n\n`);
-}
-
 function _getBpFromProduct(productID, sdeProdMap) {
   if (!sdeProdMap) return null;
   const invertedMap = new Map();
@@ -146,153 +91,7 @@ function _getBpFromProduct(productID, sdeProdMap) {
   return invertedMap.get(Number(productID)) || null;
 }
 
-function TEST_CARGOHOLD_COMPONENTS() {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const bpId = 1320; // Expanded Cargohold II Blueprint ID
-  const subCompBpId = 11545; // Crystalline Carbonide Armor Plate Blueprint ID (or adjust if SDE maps to a specific bpId)
 
-  const { sdeMatMap } = _getSdeMaps(ss);
-  const costMap = _getBlendedCostMap(ss, null, true);
-  const nameMap = _getSdeNameMap(ss);
-
-  // 1. Pull Amortization / BPC Cost for Expanded Cargohold II
-  const amortMap = _getBpoAmortizationMap(ss);
-  const bpcWacData = JSON.parse(PropertiesService.getScriptProperties().getProperty(BPC_WAC_KEY) || '{}');
-  const bpcCost = Number(bpcWacData[bpId]) || 0;
-  const amortRatePerRun = amortMap.get(bpId) || 0;
-
-  console.log("=== COMPONENT & BLUEPRINT COST AUDIT FOR EXPANDED CARGOHOLD II ===");
-  console.log(`[BLUEPRINT CAPITAL] WAC / Acquisition Cost: ${bpcCost.toLocaleString()} ISK | Amortization Rate Per Run: ${amortRatePerRun.toLocaleString()} ISK\n`);
-
-  let totalMatCost = 0;
-  const mats = sdeMatMap.get(bpId) || [];
-
-  mats.forEach(m => {
-    if (m.activityID !== 1) return;
-    const name = nameMap.get(m.materialTypeID) || m.materialTypeID;
-    const costObj = costMap.get(m.materialTypeID) || { landed: 0, raw: 0 };
-    const unitPrice = Number(costObj.landed) > 0 ? Number(costObj.landed) : Number(costObj.raw);
-    const lineCost = m.quantity * unitPrice;
-    totalMatCost += lineCost;
-
-    console.log(` - Item: ${name} (ID: ${m.materialTypeID}) | Qty: ${m.quantity} | Unit Cost: ${unitPrice.toLocaleString()} ISK | Line Cost: ${lineCost.toLocaleString()} ISK`);
-  });
-
-  const estInstall = totalMatCost * 0.05;
-  const totalRunCost = totalMatCost + estInstall + amortRatePerRun;
-
-  console.log(`\n-------------------------------------------------------------`);
-  console.log(`Total Physical Materials (Per Run): ${totalMatCost.toLocaleString()} ISK`);
-  console.log(`Estimated Install Tax (5%):         ${estInstall.toLocaleString()} ISK`);
-  console.log(`Blueprint Amortization (Per Run):   ${amortRatePerRun.toLocaleString()} ISK`);
-  console.log(`=============================================================`);
-  console.log(`TOTAL TRUE COST PER RUN:            ${totalRunCost.toLocaleString()} ISK`);
-  console.log(`=============================================================\n`);
-
-  // --- SUBLIST PIPELINE: CRYSTALLINE CARBONIDE ARMOR PLATE ---
-  console.log("=== SUBLIST PIPELINE: Crystalline Carbonide Armor Plate (ID: 11545) ===");
-  const subMats = sdeMatMap.get(subCompBpId) || [];
-  let subMatCostTotal = 0;
-  const subMeMultiplier = 0.90; // Assuming ME 10 for component build
-
-  if (subMats.length === 0) {
-    console.log(" (Note: Sub-component blueprint ID requires direct type mapping or fallback to Blended Cost cache)");
-    const cachedSubCost = costMap.get(11545) || { landed: 0, raw: 0 };
-    console.log(` - Cached Landed Cost: ${(Number(cachedSubCost.landed) || Number(cachedSubCost.raw)).toLocaleString()} ISK`);
-  } else {
-    subMats.forEach(m => {
-      if (m.activityID !== 1) return;
-      const subName = nameMap.get(m.materialTypeID) || m.materialTypeID;
-      const subCostObj = costMap.get(m.materialTypeID) || { landed: 0, raw: 0 };
-      const subUnitPrice = Number(subCostObj.landed) > 0 ? Number(subCostObj.landed) : Number(subCostObj.raw);
-      const subJobQty = Math.ceil(m.quantity * subMeMultiplier);
-      const subLineCost = subJobQty * subUnitPrice;
-      subMatCostTotal += subLineCost;
-
-      console.log(` - [Sub-Component] ${subName} (ID: ${m.materialTypeID}) | Base Qty: ${m.quantity} -> ME-Scaled Qty: ${subJobQty} | Unit Price: ${subUnitPrice.toLocaleString()} ISK | Line Cost: ${subLineCost.toLocaleString()} ISK`);
-    });
-    console.log(`\nCrystalline Carbonide Total Material Build Cost: ${subMatCostTotal.toLocaleString()} ISK`);
-  }
-  console.log(`=============================================================`);
-}
-
-function PRINT_SUBLIST_BREAKDOWN() {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const subComponentProductId = 11545; // Crystalline Carbonide Armor Plate Item ID
-
-  const { sdeMatMap, sdeProdMap } = _getSdeMaps(ss);
-  const costMap = _getBlendedCostMap(ss, null, true);
-  const nameMap = _getSdeNameMap(ss);
-
-  if (!sdeMatMap || !sdeProdMap) {
-    console.error("SDE Maps failed to load.");
-    return;
-  }
-
-  // Find the Blueprint ID associated with this product
-  let subBpId = null;
-  for (const [key, prodObj] of sdeProdMap.entries()) {
-    if (key && key.startsWith("1:") && prodObj && Number(prodObj.productTypeID) === subComponentProductId) {
-      const parts = key.split(':');
-      subBpId = Number(parts.length > 1 ? parts[1] : parts[0]);
-      break;
-    }
-  }
-
-  if (!subBpId) subBpId = 17323; // Fallback Blueprint ID
-
-  // 1. Pull Amortization / BPC Cost for this Sub-Component Blueprint
-  const amortMap = _getBpoAmortizationMap(ss);
-  const bpcWacData = JSON.parse(PropertiesService.getScriptProperties().getProperty(BPC_WAC_KEY) || '{}');
-  const strSubBpId = String(subBpId);
-  const subBpcCost = Number(bpcWacData[strSubBpId]) || 0;
-  const subAmortRatePerRun = amortMap.get(subBpId) || 0;
-
-  const materials = sdeMatMap.get(subBpId) || [];
-  const componentName = (nameMap && nameMap.get(subComponentProductId)) ? nameMap.get(subComponentProductId) : "Crystalline Carbonide Armor Plate";
-
-  console.log(`\n=============================================================`);
-  console.log(`SUBLIST BREAKDOWN: ${componentName} (BP ID: ${subBpId})`);
-  console.log(`[BLUEPRINT CAPITAL] WAC: ${subBpcCost.toLocaleString()} ISK | Amortization Rate Per Run: ${subAmortRatePerRun.toLocaleString()} ISK`);
-  console.log(`=============================================================`);
-
-  if (materials.length === 0) {
-    console.log(`⚠️ No SDE materials found for Blueprint ID ${subBpId}. Falling back to blended cost cache.`);
-    const cachedCost = costMap.get(subComponentProductId) || { landed: 0, raw: 0 };
-    console.log(`Cached Landed Cost: ${(Number(cachedCost.landed) || Number(cachedCost.raw)).toLocaleString()} ISK`);
-    console.log(`=============================================================\n`);
-    return;
-  }
-
-  let totalSubMatCost = 0;
-  const meLevel = 10; // Standard ME 10 component spec
-  const meMultiplier = (100 - meLevel) / 100;
-
-  materials.forEach(m => {
-    if (!m || m.activityID !== 1) return; // Activity 1 = Manufacturing
-    const matName = (nameMap && nameMap.get(m.materialTypeID)) ? nameMap.get(m.materialTypeID) : m.materialTypeID;
-    const baseQty = Number(m.quantity) || 0;
-    const jobQty = Math.ceil(baseQty * meMultiplier);
-
-    const costObj = costMap.get(m.materialTypeID) || { landed: 0, raw: 0 };
-    const unitPrice = Number(costObj.landed) > 0 ? Number(costObj.landed) : Number(costObj.raw);
-    const lineCost = jobQty * unitPrice;
-    totalSubMatCost += lineCost;
-
-    console.log(` - [${matName}] (ID: ${m.materialTypeID}) | Base Qty: ${baseQty} -> ME-10 Qty: ${jobQty} | Unit Price: ${unitPrice.toLocaleString(undefined, { minimumFractionDigits: 2 })} ISK | Line Cost: ${lineCost.toLocaleString(undefined, { minimumFractionDigits: 2 })} ISK`);
-  });
-
-  const estSubInstall = totalSubMatCost * 0.05; // 5% Facility Install Tax
-  const grandTotal = totalSubMatCost + estSubInstall + subAmortRatePerRun;
-
-  console.log(`-------------------------------------------------------------`);
-  console.log(`Total Physical Sub-Component Cost:   ${totalSubMatCost.toLocaleString(undefined, { minimumFractionDigits: 2 })} ISK`);
-  console.log(`Estimated Component Install (5%):    ${estSubInstall.toLocaleString(undefined, { minimumFractionDigits: 2 })} ISK`);
-  console.log(`Blueprint Amortization (Per Run):    ${subAmortRatePerRun.toLocaleString(undefined, { minimumFractionDigits: 2 })} ISK`);
-  console.log(`=============================================================`);
-  console.log(`TRUE LANDED SUB-COMPONENT COST:      ${grandTotal.toLocaleString(undefined, { minimumFractionDigits: 2 })} ISK`);
-  console.log(`=============================================================\n`);
-}
 
 // ----------------------------------------------------------------------
 // --- NITRO BOM ENGINE V3.5 (CLEAN HYBRID: MFG + INVENTION ONLY) ---
@@ -801,8 +600,9 @@ function generateConsolidatedRequirements(ss) {
     }
   }
 
-  const costMap = typeof _getBlendedCostMap === 'function' ? _getBlendedCostMap(ss, null, true) : new Map();
-  const nameMap = typeof _getSdeNameMap === 'function' ? _getSdeNameMap(ss) : new Map();
+  const costMap = _getBlendedCostMap(ss, null, true);
+  const nameMap = _getSdeNameMap(ss);
+  if (!costMap || !nameMap) throw Error("Error: CostMap or nameMap is Missing");
 
   // --- 2. LOAD CONSUMPTION VELOCITY MAP (WATERFALL: 5D -> 7D -> 30D -> LIFETIME) ---
   const velocityMap = new Map();
@@ -812,7 +612,6 @@ function generateConsolidatedRequirements(ss) {
       const velData = velRange.getValues();
       for (let i = 1; i < velData.length; i++) {
         const vMatId = Number(velData[i][0]);
-        // Col 1 is Effective Daily Burn from the waterfall calculation
         const effectiveBurn = Number(velData[i][1]) || 0;
         if (vMatId > 0) {
           velocityMap.set(vMatId, effectiveBurn);
@@ -826,12 +625,102 @@ function generateConsolidatedRequirements(ss) {
   // --- 2.5 LOAD ACTIVE BUY ORDERS FROM STATIC CACHE ---
   const buyOrdersMap = typeof _getActiveBuyOrdersMapFromCache === 'function' ? _getActiveBuyOrdersMapFromCache(ss) : new Map();
 
+  // --- 2.6 LOAD PENDING DELIVERIES (WHACK-A-MOLE STATIONS) ---
+  const deliveriesMap = new Map();
+  try {
+    const delRange = ss.getRangeByName("NR_DELIVERIES_HANGARS");
+    if (delRange) {
+      const delData = delRange.getValues();
+      for (let i = 1; i < delData.length; i++) {
+        const rawId = String(delData[i][0] || 0).replace(/,/g, '');
+        const dMatId = Number(rawId);
+        const rawStock = String(delData[i][2] || 0).replace(/,/g, '');
+        const incomingStock = Number(rawStock);
+
+        if (dMatId > 0 && incomingStock > 0) {
+          const currentStock = deliveriesMap.get(dMatId) || 0;
+          deliveriesMap.set(dMatId, currentStock + incomingStock);
+        }
+      }
+    }
+  } catch (e) {
+    console.error(`[DIAGNOSTIC] Error loading deliveries map from NR_DELIVERIES_HANGARS: ${e.message}`);
+  }
+
+  // --- 2.65 LOAD ITEMS BAKING IN INDUSTRY (NR_ESI_CORP_JOBS) ---
+  const bakingMap = new Map();
+  try {
+    const jobRange = ss.getRangeByName("NR_ESI_CORP_JOBS");
+    if (jobRange) {
+      const jobData = jobRange.getValues();
+      if (jobData && jobData.length >= 2) {
+        const jHeaders = jobData[0].map(h => String(h || '').toLowerCase().trim());
+        const actIdx = jHeaders.indexOf('activity_id');
+        const prodIdx = jHeaders.indexOf('product_type_id');
+        const statusIdx = jHeaders.indexOf('status');
+        const runsIdx = jHeaders.indexOf('runs');
+        const uprIdx = jHeaders.indexOf('units_per_run');
+        const totQtyIdx = jHeaders.indexOf('total_quantity');
+
+        if (prodIdx !== -1 && statusIdx !== -1) {
+          for (let i = 1; i < jobData.length; i++) {
+            const row = jobData[i];
+            const status = String(row[statusIdx] || '').toLowerCase().trim();
+            if (status !== 'active' && status !== 'ready') continue;
+
+            const actId = actIdx !== -1 ? clean(row[actIdx]) : 1;
+            // Activity 1 = Manufacturing, Activity 11 = Reactions
+            if (actId !== 1 && actId !== 11) continue;
+
+            const prodId = clean(row[prodIdx]);
+            if (prodId <= 0) continue;
+
+            let bakingQty = totQtyIdx !== -1 ? clean(row[totQtyIdx]) : 0;
+            if (bakingQty <= 0 && runsIdx !== -1) {
+              const runs = clean(row[runsIdx]);
+              const upr = (uprIdx !== -1 && clean(row[uprIdx]) > 0) ? clean(row[uprIdx]) : (yieldMap.get(prodId) || 1);
+              bakingQty = runs * upr;
+            }
+
+            if (bakingQty > 0) {
+              bakingMap.set(prodId, (bakingMap.get(prodId) || 0) + bakingQty);
+            }
+          }
+        }
+      }
+    }
+  } catch (e) {
+    console.error(`[DIAGNOSTIC] Error loading baking jobs map from NR_ESI_CORP_JOBS: ${e.message}`);
+  }
+
+  // --- 2.7 LOAD PROJECTED BUILD COSTS ---
+  const projectedCostMap = new Map();
+  try {
+    const projRange = ss.getRangeByName("NR_PROJECTED_BUILD_COSTS");
+    if (projRange) {
+      const projData = projRange.getValues();
+      for (let i = 1; i < projData.length; i++) {
+        const rawId = String(projData[i][0] || 0).replace(/,/g, '');
+        const pMatId = Number(rawId);
+
+        const rawCost = String(projData[i][2] || 0).replace(/[^0-9.-]/g, '');
+        const projCost = Number(rawCost) || 0;
+
+        if (pMatId > 0) {
+          projectedCostMap.set(pMatId, projCost);
+        }
+      }
+    }
+  } catch (e) {
+    console.error(`[DIAGNOSTIC] Error loading projected costs map from NR_PROJECTED_BUILD_COSTS: ${e.message}`);
+  }
+
   const rawData = sourceSheet.getDataRange().getValues();
   if (!rawData || rawData.length === 0) return;
 
   let headers = [];
   let headerRowIndex = -1;
-  let col = { id: -1, cost: -1, name: -1, bufferPct: -1, deficit31d: -1, onHand: -1 };
+  let col = { id: -1, cost: -1, name: -1, req10d: -1, bufferPct: -1, deficit31d: -1, onHand: -1 };
 
   for (let r = 0; r < Math.min(rawData.length, 12); r++) {
     const checkRow = rawData[r].map(h => String(h || '').toLowerCase().trim());
@@ -845,6 +734,7 @@ function generateConsolidatedRequirements(ss) {
       col.id = idIdx;
       col.name = nameIdx;
       col.deficit31d = deficitIdx;
+      col.req10d = checkRow.findIndex(h => h.includes("requirement"));
       col.cost = checkRow.findIndex(h => h.includes("cost") || h.includes("price") || h.includes("wag"));
       col.bufferPct = checkRow.findIndex(h => h.includes("buffer"));
       col.onHand = checkRow.findIndex(h => h.includes("on hand") || h.includes("stock"));
@@ -857,8 +747,9 @@ function generateConsolidatedRequirements(ss) {
 
   const OUT_HEADERS = [
     "Material Name", "Buffer Status", "Daily Burn (Velocity)",
-    "Stock on Hand", "Active Buy Orders", "Runway (Days)", "Net Need to Buy",
-    "Net Number of Runs", "WAG (Max Buy Price)", "Logistics Action"
+    "Stock on Hand", "Active Buy Orders", "In Transit", "Baking in Industry",
+    "Runway (Days)", "Net Need to Buy", "Net Number of Runs",
+    "WAG (Max Buy Price)", "Projected Build Cost", "Logistics Action"
   ];
 
   let results = [];
@@ -869,83 +760,57 @@ function generateConsolidatedRequirements(ss) {
     if (!name) continue;
 
     const matId = col.id !== -1 ? Number(r[col.id]) : 0;
-
-    // THE GHOST KILLER: If the ID is 0 or blank, skip the row entirely.
     if (matId === 0) continue;
 
     if (matId > 0) processedMatIds.add(matId);
 
+    const req10d = col.req10d !== -1 ? clean(r[col.req10d]) : 0;
     const rawStaticDeficit = clean(r[col.deficit31d]);
     const buffer = (col.bufferPct !== -1 && clean(r[col.bufferPct]) > 0) ? clean(r[col.bufferPct]) : TARGET_BUFFER_DAYS;
     const wagCost = col.cost !== -1 ? clean(r[col.cost]) : 0;
 
     const stockOnHand = col.onHand !== -1 ? clean(r[col.onHand]) : 0;
     const rawActiveBuy = buyOrdersMap.get(matId) || 0;
+    const rawDeliveries = deliveriesMap.get(matId) || 0;
+    const rawBaking = bakingMap.get(matId) || 0;
+
     const activeBuyOrders = rawActiveBuy > 0 ? rawActiveBuy : "";
-    const dailyBurn = velocityMap.get(matId) || 0;
+    const inTransitOrders = rawDeliveries > 0 ? rawDeliveries : "";
+    const bakingOrders = rawBaking > 0 ? rawBaking : "";
 
-    const runwayDays = (dailyBurn > 0) ? Math.round(stockOnHand / dailyBurn) : (stockOnHand > 0 ? 999 : 0);
+    // BRAKE: Only apply historical factory burn if the item actually has active demand on the BOM (req10d > 0)
+    // Otherwise, use active BOM demand rate (req10d / 10) so braked products don't trigger runaway input buying!
+    const rawHistoricalBurn = velocityMap.get(matId) || 0;
+    const activeBomBurn = req10d > 0 ? (req10d / 10) : 0;
+    const dailyBurn = req10d > 0 ? Math.min(rawHistoricalBurn || activeBomBurn, activeBomBurn * 1.5) : 0;
 
-    const totalEffectiveStock = stockOnHand + rawActiveBuy;
+    const totalEffectiveStock = stockOnHand + rawActiveBuy + rawDeliveries + rawBaking;
+    const runwayDays = (dailyBurn > 0) ? Math.round(totalEffectiveStock / dailyBurn) : (totalEffectiveStock > 0 ? 999 : 999);
+
     const safetyStockRequired = dailyBurn * TARGET_BUFFER_DAYS;
-    const velocityDeficit = Math.max(0, safetyStockRequired - totalEffectiveStock);
-    const netNeedToBuy = Math.max(rawStaticDeficit, Math.round(velocityDeficit));
+    const velocityDeficit = req10d > 0 ? Math.max(0, safetyStockRequired - totalEffectiveStock) : 0;
+    const staticDeficitAdjusted = Math.max(0, rawStaticDeficit - (rawActiveBuy + rawDeliveries + rawBaking));
+    const netNeedToBuy = Math.max(staticDeficitAdjusted, Math.round(velocityDeficit));
 
+    // SYNCED LOGIC: Only populate Runs and Projected Cost if a Blueprint exists
     let netRuns = "";
+    let projCost = "";
     if (yieldMap.has(matId)) {
       const baseYield = yieldMap.get(matId);
       netRuns = netNeedToBuy > 0 ? Math.ceil(netNeedToBuy / baseYield) : 0;
+      projCost = projectedCostMap.get(matId) || 0;
     }
 
-    const action = getLogisticsAction(runwayDays, CRITICAL_DAYS, WARNING_DAYS, TARGET_BUFFER_DAYS, dailyBurn, buffer, netNeedToBuy, stockOnHand, netRuns);
+    const action = getLogisticsAction(runwayDays, CRITICAL_DAYS, WARNING_DAYS, TARGET_BUFFER_DAYS, dailyBurn, buffer, netNeedToBuy, stockOnHand, netRuns, rawBaking, req10d);
 
     results.push({
-      data: [name, buffer, dailyBurn, stockOnHand, activeBuyOrders, runwayDays === 999 ? ">999" : runwayDays, netNeedToBuy, netRuns, wagCost, action],
-      sortKey: runwayDays
+      data: [
+        name, buffer, dailyBurn, stockOnHand, activeBuyOrders,
+        inTransitOrders, bakingOrders, runwayDays === 999 ? ">999" : runwayDays,
+        netNeedToBuy, netRuns, wagCost, projCost, action
+      ],
+      sortKey: netNeedToBuy > 0 ? runwayDays : 9999 + runwayDays
     });
-  }
-
-  // --- FULLY INTEGRATE VELOCITY ITEMS (DECRYPTORS / CONSUMABLES) ---
-  let velocityIntegratedCount = 0;
-  for (const [matId, dailyBurn] of velocityMap.entries()) {
-    if (matId > 0 && !processedMatIds.has(matId)) {
-      velocityIntegratedCount++;
-
-      const itemName = nameMap.get(matId);
-
-      // NO MORE SILENT FALLBACKS. THROW A HARD ERROR IF SDE FAILS
-      if (!itemName) {
-        throw new Error(`CRITICAL SDE HALT: Velocity engine found orphaned Material ID [${matId}], but it is MISSING from your 'SDE_invTypes' map. Add it immediately!`);
-      }
-
-      const stockOnHand = 0;
-      const rawActiveBuy = buyOrdersMap.get(matId) || 0;
-      const activeBuyOrders = rawActiveBuy > 0 ? rawActiveBuy : "";
-
-      const costObj = costMap.get(matId) || { landed: 0, raw: 0 };
-      const wagCost = Number(costObj.landed) > 0 ? Number(costObj.landed) : Number(costObj.raw);
-
-      const runwayDays = (dailyBurn > 0) ? Math.round(stockOnHand / dailyBurn) : 999;
-
-      const totalEffectiveStock = stockOnHand + rawActiveBuy;
-      const safetyStockRequired = dailyBurn * TARGET_BUFFER_DAYS;
-      const netNeedToBuy = Math.max(0, Math.round(safetyStockRequired - totalEffectiveStock));
-
-      let netRuns = "";
-      if (yieldMap.has(matId)) {
-        const baseYield = yieldMap.get(matId);
-        netRuns = netNeedToBuy > 0 ? Math.ceil(netNeedToBuy / baseYield) : 0;
-      }
-
-      const buffer = TARGET_BUFFER_DAYS;
-
-      const action = getLogisticsAction(runwayDays, CRITICAL_DAYS, WARNING_DAYS, TARGET_BUFFER_DAYS, dailyBurn, buffer, netNeedToBuy, stockOnHand, netRuns);
-
-      results.push({
-        data: [itemName, buffer, dailyBurn, stockOnHand, activeBuyOrders, runwayDays === 999 ? ">999" : runwayDays, netNeedToBuy, netRuns, wagCost, action],
-        sortKey: runwayDays
-      });
-    }
   }
 
   results.sort((a, b) => a.sortKey - b.sortKey);
@@ -953,9 +818,10 @@ function generateConsolidatedRequirements(ss) {
 
   const TABLE_START_ROW = 6;
   const lastRow = sheet.getLastRow();
+  const lastCol = Math.max(sheet.getLastColumn(), OUT_HEADERS.length);
 
   if (lastRow >= TABLE_START_ROW) {
-    sheet.getRange(TABLE_START_ROW, 1, lastRow - TABLE_START_ROW + 1, OUT_HEADERS.length).clearContent();
+    sheet.getRange(TABLE_START_ROW, 1, lastRow - TABLE_START_ROW + 1, lastCol).clearContent();
   }
 
   sheet.getRange(TABLE_START_ROW, 1, 1, OUT_HEADERS.length).setValues([OUT_HEADERS]).setFontWeight("bold");
@@ -964,10 +830,17 @@ function generateConsolidatedRequirements(ss) {
   }
 }
 
-function getLogisticsAction(runwayDays, criticalDays, warningDays, targetBufferDays, dailyBurn, buffer, netNeedToBuy, stockOnHand, netRuns) {
+function getLogisticsAction(runwayDays, criticalDays, warningDays, targetBufferDays, dailyBurn, buffer, netNeedToBuy, stockOnHand, netRuns, rawBaking = 0, req10d = 0) {
+  // --- 0. DORMANT BRAKE: No active BOM demand ---
+  if (req10d <= 0 && netNeedToBuy <= 0) {
+    if (rawBaking > 0) return `IDLE: NO BOM DEMAND (${rawBaking} BAKING)`;
+    return "IDLE: NO ACTIVE BOM DEMAND";
+  }
+
   // --- 1. FACTORY OVERRIDE (In-House Manufacturing) ---
   const runs = Number(netRuns) || 0;
   if (runs > 0) {
+    if (stockOnHand === 0 && rawBaking > 0) return `FACTORY BAKING (${rawBaking}): QUEUE ${runs} MORE RUNS`;
     if (stockOnHand === 0) return `FACTORY CRITICAL: 0 STOCK - QUEUE ${runs} RUNS IMMEDIATELY`;
     if (runwayDays <= criticalDays) return `FACTORY CRITICAL: QUEUE ${runs} RUNS IMMEDIATELY`;
     if (runwayDays <= warningDays) return `FACTORY WARNING: QUEUE ${runs} RUNS SOON`;
@@ -975,8 +848,11 @@ function getLogisticsAction(runwayDays, criticalDays, warningDays, targetBufferD
     return "FACTORY: ACTIVE DEFICIT";
   }
 
+  if (rawBaking > 0 && netNeedToBuy === 0) {
+    return `FACTORY: BAKING IN INDUSTRY (${rawBaking} IN OVEN)`;
+  }
+
   // --- 2. STANDARD MARKET LOGISTICS (Jita Restock) ---
-  // Hard override: If you need to buy it to run a job, and you have exactly 0 physically on hand, it is critical.
   if (netNeedToBuy > 0 && stockOnHand === 0) return `CRITICAL: 0 STOCK - IMMEDIATE RESTOCK`;
 
   if (runwayDays <= criticalDays) return `CRITICAL: RUNWAY < ${criticalDays} DAYS - IMMEDIATE RESTOCK`;
@@ -1240,91 +1116,7 @@ function clearMetadataStatusBulk() {
   console.log(`[FAST PATCH COMPLETE] Stripped 'last_status' from ${updatedCount} rows without timing out.`);
 }
 
-function XRAY_CARGOHOLD_BUILD_COST() {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const bpId = 1318; // Expanded Cargohold II Blueprint ID
 
-  const bpcWacData = JSON.parse(PropertiesService.getScriptProperties().getProperty(BPC_WAC_KEY) || '{}');
-  const internalBpcMap = _buildInternalBpcMap_(ss);
-  const amortMap = _getBpoAmortizationMap(ss);
-
-  console.log("--- EXPANDED CARGOHOLD II COST X-RAY ---");
-  console.log("Custom BPC Map Value:", internalBpcMap.get(bpId) || 0);
-  console.log("Script Prop WAC Value:", bpcWacData[bpId] || bpcWacData[String(bpId)] || 0);
-  console.log("Amort Map Value (Per Run):", amortMap.get(bpId) || 0);
-}
-
-function SNIPER_TRACE_CARGOHOLD() {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const TARGET_PRODUCT_ID = 2048; // Corrected to Expanded Cargohold II
-
-  const sdeMaps = _getSdeMaps(ss);
-  let targetBpId = null;
-
-  // 1. Find the Blueprint ID
-  for (const [key, prodObj] of sdeMaps.sdeProdMap.entries()) {
-    if (prodObj && (Number(prodObj.typeID) === TARGET_PRODUCT_ID || Number(prodObj.productTypeID) === TARGET_PRODUCT_ID)) {
-      const parts = key.split(':');
-      targetBpId = Number(parts.length > 1 ? parts[1] : parts[0]);
-      break;
-    }
-  }
-
-  if (!targetBpId) targetBpId = 1320; // Hardcoded fallback for Cargohold II BP
-
-  const materials = sdeMaps.sdeMatMap.get(targetBpId) || [];
-  const nameMap = _getSdeNameMap(ss);
-
-  const reqMatIds = materials.filter(m => m.activityID === 1).map(m => m.materialTypeID);
-
-  // Force a clean cache rebuild for this run
-  blendedCache.clear();
-  _blendedCostLoaded = false;
-  const costMap = _getBlendedCostMap(ss, Array.from(reqMatIds), true);
-
-  // Replicate exact generateProjectedCostTable Math
-  const presetRuns = 10;
-  const meLevel = 4; // Assuming T2 default/waterfall
-  const meMultiplier = (100 - meLevel) / 100;
-
-  let totalMatCostBatch = 0;
-
-  console.log(`\n\n========== SNIPER TRACE: Damage Control II (Runs: ${presetRuns}) ==========`);
-  console.log(`Blueprint ID: ${targetBpId}`);
-
-  materials.forEach(m => {
-    if (m.activityID !== 1) return;
-    const matName = nameMap.get(m.materialTypeID) || m.materialTypeID;
-    const baseQty = Number(m.quantity);
-
-    // Exact same math as your engine
-    const jobQty = Math.ceil(baseQty * meMultiplier * presetRuns);
-
-    const costObj = costMap.get(m.materialTypeID) || { landed: 0, raw: 0 };
-    const unitPrice = Number(costObj.landed) > 0 ? Number(costObj.landed) : Number(costObj.raw);
-    const lineCost = jobQty * unitPrice;
-
-    totalMatCostBatch += lineCost;
-
-    console.log(` - [${matName}] BaseQty: ${baseQty} -> JobQty(Batch): ${jobQty} | Unit Price: ${unitPrice.toLocaleString(undefined, { minimumFractionDigits: 2 })} ISK | Line Cost: ${lineCost.toLocaleString(undefined, { minimumFractionDigits: 2 })} ISK`);
-  });
-
-  const bpcWacData = JSON.parse(PropertiesService.getScriptProperties().getProperty(BPC_WAC_KEY) || '{}');
-  const wac = Number(bpcWacData[targetBpId]) || 0;
-  const amortizationBatch = (wac / presetRuns) * presetRuns;
-
-  const estInstallBatch = totalMatCostBatch * 0.05;
-  const totalCostBatch = totalMatCostBatch + estInstallBatch + amortizationBatch;
-  const unitCost = totalCostBatch / presetRuns;
-
-  console.log(`\n--- BATCH TOTALS (10 Runs) ---`);
-  console.log(`Total Materials (Batch): ${totalMatCostBatch.toLocaleString()} ISK`);
-  console.log(`Total Install (Batch): ${estInstallBatch.toLocaleString()} ISK`);
-  console.log(`Total Amortization (Batch): ${amortizationBatch.toLocaleString()} ISK`);
-  console.log(`--- PER UNIT FINAL COST ---`);
-  console.log(`Unit Cost: ${unitCost.toLocaleString(undefined, { minimumFractionDigits: 2 })} ISK`);
-  console.log(`=================================================================\n\n`);
-}
 
 function safeParse(str) {
   try {
@@ -1408,152 +1200,6 @@ function repairBpcWacCache() {
   SCRIPT_PROP.setProperty(BPC_WAC_KEY, JSON.stringify(finalWacData));
 
   console.log(`[REPAIR SUCCESS] Loaded clean per-BPC WAC data for ${Object.keys(finalWacData).length} blueprints. Ignored ${purgedCount} invalid entries.`);
-}
-
-function XRAY_MISSING_JOB() {
-  const TARGET_JOB_ID = "662047470";
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const log = typeof LoggerEx !== 'undefined' ? LoggerEx.withTag('XRAY') : Logger;
-
-  log.log(`--- STARTING X-RAY ON JOB ${TARGET_JOB_ID} ---`);
-  const jobMap = _getJobMap(ss, false);
-  const job = jobMap.get(TARGET_JOB_ID);
-
-  if (!job) {
-    log.log(`❌ DEAD AT GATE 1: Job not found in the cache map. Check if the ID in the 'ESI Corp Jobs' sheet exactly matches what you pasted.`);
-    return;
-  }
-  log.log(`✅ GATE 1 PASSED: Job found in cache. (Activity: ${job.activity_id}, Status: ${job.status}, Blueprint ID: ${job.blueprint_type_id})`);
-
-  const SCRIPT_PROP = PropertiesService.getScriptProperties();
-  const processedJobIds = new Set(JSON.parse(SCRIPT_PROP.getProperty('processedIndustryJobIds') || '[]'));
-
-  if (processedJobIds.has(TARGET_JOB_ID)) {
-    log.log(`❌ DEAD AT GATE 2: Job ID is sitting in the 'processedJobIds' memory bank. The script already processed this and is ignoring it.`);
-    return;
-  }
-  log.log(`✅ GATE 2 PASSED: Job is recognized as new.`);
-
-  const targetActivities = [1, 3, 4, 8];
-  if (!targetActivities.includes(parseInt(job.activity_id))) {
-    log.log(`❌ DEAD AT GATE 3: Activity ID ${job.activity_id} is being actively filtered out.`);
-    return;
-  }
-  log.log(`✅ GATE 3 PASSED: Activity ID is valid.`);
-
-  const validStates = ['active', 'ready', 'delivered', 'cancelled', 'reverted'];
-  if (!validStates.includes(job.status)) {
-    log.log(`❌ DEAD AT GATE 4: Status '${job.status}' is not in the trackable whitelist.`);
-    return;
-  }
-  log.log(`✅ GATE 4 PASSED: Status is trackable.`);
-
-  const { sdeMatMap, sdeProdMap } = _getSdeMaps(ss);
-  const materials = sdeMatMap.get(Number(job.blueprint_type_id));
-  const product = sdeProdMap.get(`${job.activity_id}:${job.blueprint_type_id}`);
-
-  if (!materials) {
-    log.log(`❌ DEAD AT GATE 5A: No 'materials' recipe found in SDE map for Blueprint ID ${job.blueprint_type_id}.`);
-    return;
-  }
-  if (!product && parseInt(job.activity_id) === 1) {
-    log.log(`❌ DEAD AT GATE 5B: No 'product' yield found in SDE map for Blueprint ID ${job.blueprint_type_id}.`);
-    return;
-  }
-  log.log(`✅ GATE 5 PASSED: SDE mappings exist.`);
-  log.log(`🔥 CONCLUSION: The job perfectly clears all gates. If it is vanishing, it is being overwritten during the ML.forSheet upsert operation.`);
-}
-
-
-function INSPECT_PROCESSED_JOB_IDS() {
-  const SCRIPT_PROP = PropertiesService.getScriptProperties();
-  const data = JSON.parse(SCRIPT_PROP.getProperty("INDUSTRY_JOB_KEY") || "[]");
-  console.log("Currently tracking " + data.length + " job IDs.");
-  console.log(data);
-}
-
-function DEBUG_NAME_LOOKUP() {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const nameMap = getIndyTypeMap(ss);
-  const targetId = 116411;
-
-  if (nameMap.has(targetId)) {
-    console.log(`DEBUG: ID ${targetId} resolves to: "${nameMap.get(targetId)}"`);
-  } else {
-    console.log(`DEBUG: ID ${targetId} is missing from the map entirely.`);
-  }
-}
-
-
-
-function SNIPER_TRACE_CARGOHOLD_OVERRIDE() {
-  const log = typeof LoggerEx !== 'undefined' ? LoggerEx.withTag('SNIPER') : Logger;
-
-  const forcedMaterialCost = 160027.83; // Your base material + install cost
-  const forcedBpcWac = 803019.80;     // Your target 80k amortization batch cost (10 runs)
-  const presetRuns = 10;
-
-  const amortizationCost = forcedBpcWac / presetRuns;
-  const estInstall = forcedMaterialCost * 0.05;
-  const finalProjected = forcedMaterialCost + amortizationCost;
-
-  log.log(`\n\n========== FORCED TARGET TRACE: Expanded Cargohold II ==========`);
-  log.log(`    - Raw Material + Tax : ${forcedMaterialCost.toLocaleString(undefined, { minimumFractionDigits: 2 })} ISK`);
-  log.log(`    - BPC Amortization   : ${amortizationCost.toLocaleString(undefined, { minimumFractionDigits: 2 })} ISK`);
-  log.log(`    - Final Projected Cost : ${finalProjected.toLocaleString(undefined, { minimumFractionDigits: 2 })} ISK`);
-  log.log(`=================================================================\n\n`);
-}
-
-function CHECK_T1_CARGOHOLD() {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const T1_PRODUCT_ID = 1319; // Expanded Cargohold I
-  const costMap = _getBlendedCostMap(ss, [T1_PRODUCT_ID]);
-  const costObj = costMap.get(T1_PRODUCT_ID);
-
-  console.log(`Expanded Cargohold I (ID ${T1_PRODUCT_ID}) Cost in Cache:`, costObj);
-}
-
-function SNIPER_TRACE_EM_RIG() {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const log = typeof LoggerEx !== 'undefined' ? LoggerEx.withTag('SNIPER') : Logger;
-
-  const TARGET_BP_ID = 1319; // Hobgoblin II
-  const TARGET_PRODUCT_ID = 1320;
-
-  const { sdeMatMap } = _getSdeMaps(ss);
-  const costMap = _getBlendedCostMap(ss);
-  const nameMap = _getSdeNameMap(ss);
-  const bpcWacData = JSON.parse(PropertiesService.getScriptProperties().getProperty(BPC_WAC_KEY) || '{}');
-
-  const configMap = _getMasterBlueprintConfig(ss);
-  const waterfallStatsMap = _buildWaterfallBlueprintStatsMap([TARGET_BP_ID], configMap);
-  const waterfallStats = waterfallStatsMap.get(TARGET_BP_ID);
-
-  const materials = sdeMatMap.get(TARGET_BP_ID) || [];
-  const debugName = nameMap.get(TARGET_PRODUCT_ID) || TARGET_PRODUCT_ID;
-
-  log.log(`\n\n========== SNIPER TRACE: ${debugName} ==========`);
-  log.log(`1. AMORTIZATION (BPC COST)`);
-  log.log(`   - WAC Cache Memory  : ${bpcWacData[TARGET_BP_ID] || 0} ISK`);
-  log.log(`   - Waterfall History : ${waterfallStats ? waterfallStats.avgCost : 0} ISK`);
-
-  log.log(`\n2. MATERIAL BREAKDOWN (ME: ${waterfallStats ? waterfallStats.me : 0})`);
-  let totalMatCost = 0;
-
-  materials.forEach(m => {
-    if (m.activityID !== 1) return;
-    const matName = nameMap.get(m.materialTypeID) || m.materialTypeID;
-    const baseQty = Number(m.quantity);
-    const unitPrice = (costMap.get(m.materialTypeID) || { landed: 0 }).landed;
-    const lineCost = baseQty * unitPrice;
-    totalMatCost += lineCost;
-
-    log.log(`   - [${matName}] Qty: ${baseQty} | Unit Price: ${unitPrice.toLocaleString(undefined, { minimumFractionDigits: 2 })} ISK | Line Cost: ${lineCost.toLocaleString(undefined, { minimumFractionDigits: 2 })} ISK`);
-  });
-
-  log.log(`\n3. TOTALS`);
-  log.log(`   - Raw Material Sum : ${totalMatCost.toLocaleString(undefined, { minimumFractionDigits: 2 })} ISK`);
-  log.log(`=================================================================\n\n`);
 }
 
 // ----------------------------------------------------------------------
@@ -1739,32 +1385,6 @@ function generateProjectedCostTable(ss) {
   }
 
   LOG.info(`Done: ${outputRows.length} items updated seamlessly via Optimized Array.`);
-}
-
-function DEBUG_CHECK_PRICES() {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const costMap = _getBlendedCostMap(ss, null, true);
-  const marketMap = _getMarketMedianMap(ss);
-
-  console.log("Blended Cost Map size:", costMap.size);
-  console.log("Market Median Map size:", marketMap.size);
-
-  // Test a common material like Tritanium (Type ID 34)
-  console.log("Tritanium Cost Obj:", costMap.get(34));
-  console.log("Tritanium Market Median:", marketMap.get(34));
-}
-
-function DEBUG_CHECK_OUTPUT_SHEET() {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const sheet = ss.getSheetByName("Projected_Build_Costs");
-  if (!sheet) {
-    console.log("Sheet 'Projected_Build_Costs' not found.");
-    return;
-  }
-
-  const data = sheet.getRange(1, 1, Math.min(10, sheet.getLastRow()), sheet.getLastColumn()).getValues();
-  console.log("Projected_Build_Costs Header & First 5 Rows:");
-  data.forEach((row, idx) => console.log(`Row ${idx + 1}:`, row));
 }
 
 // ----------------------------------------------------------------------
@@ -2023,6 +1643,7 @@ function _calculateProjectedTax(params) {
   let baseJobCost = 0;
 
   materialList.forEach(mat => {
+    if (mat.activityID !== undefined && Number(mat.activityID) !== Number(activityId)) return;
     const matId = mat.materialTypeID;
 
     // Safely resolve the base price for tax (SDE -> Cost Map -> Market Median -> 0)
@@ -2275,45 +1896,6 @@ function createLedgerRow(job, source, totalCost, itemName) {
       updated_at: new Date().getTime()
     }
   };
-}
-
-function FIX_INFLATED_LEDGER_ROWS() {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const sheet = ss.getSheetByName('Material_Ledger');
-  if (!sheet) {
-    console.log("Material_Ledger sheet not found.");
-    return;
-  }
-
-  const data = sheet.getDataRange().getValues();
-  const headers = data[0].map(h => String(h).toLowerCase().trim());
-
-  const typeIdCol = headers.indexOf('type_id');
-  const unitValCol = headers.indexOf('unit_value_filled');
-  const sourceCol = headers.indexOf('source');
-
-  if (typeIdCol === -1 || unitValCol === -1) {
-    console.log("Required columns not found in Material_Ledger.");
-    return;
-  }
-
-  let updatedCount = 0;
-  // Target Type ID 1320 (Expanded Cargohold II)
-  for (let i = 1; i < data.length; i++) {
-    const row = data[i];
-    const tid = Number(row[typeIdCol]);
-    const source = String(row[sourceCol] || '').toUpperCase();
-
-    // If it's an invention row for Expanded Cargohold II and has the bloated cost (> 1M)
-    if (tid === 1320 && source === 'INVENTION') {
-      // Fix unit_value_filled to the correct per-run cost or batch cost
-      row[unitValCol] = 80301.98; // 803k batch / 10 runs
-      updatedCount++;
-    }
-  }
-
-  sheet.getDataRange().setValues(data);
-  console.log(`Successfully patched ${updatedCount} inflated ledger rows for Expanded Cargohold II.`);
 }
 
 function forceEmergencyLedgerRecalculation() {
@@ -2602,36 +2184,7 @@ function runIndustryLedgerUpdate(ss, startTime, jobMap, sdeMaps, holdAnesthesia)
 }
 
 
-function SNIPER_TRACE_CARGOHOLD_II() {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const TARGET_PRODUCT_ID = 1319; // Expanded Cargohold II Product ID
-  const TARGET_BP_ID = 1320;      // Expanded Cargohold II Blueprint ID
 
-  const { sdeMatMap } = _getSdeMaps(ss);
-  const costMap = _getBlendedCostMap(ss);
-  const nameMap = _getSdeNameMap(ss);
-
-  const materials = sdeMatMap.get(TARGET_BP_ID) || [];
-
-  console.log(`\n\n========== SNIPER TRACE: Expanded Cargohold II (BP ID: ${TARGET_BP_ID}) ==========`);
-  let totalMatCost = 0;
-
-  materials.forEach(m => {
-    if (m.activityID !== 1) return;
-    const matName = nameMap.get(m.materialTypeID) || m.materialTypeID;
-    const baseQty = Number(m.quantity);
-
-    const costObj = costMap.get(m.materialTypeID) || { landed: 0, raw: 0 };
-    const unitPrice = Number(costObj.landed) > 0 ? Number(costObj.landed) : Number(costObj.raw);
-    const lineCost = baseQty * unitPrice;
-    totalMatCost += lineCost;
-
-    console.log(` - [${matName}] (ID: ${m.materialTypeID}) BaseQty: ${baseQty} | Unit Price: ${unitPrice.toLocaleString(undefined, { minimumFractionDigits: 2 })} ISK | Line Cost: ${lineCost.toLocaleString(undefined, { minimumFractionDigits: 2 })} ISK`);
-  });
-
-  console.log(`\nTotal Calculated Material Cost per Run: ${totalMatCost.toLocaleString(undefined, { minimumFractionDigits: 2 })} ISK`);
-  console.log(`=================================================================\n\n`);
-}
 
 // ----------------------------------------------------------------------
 // --- DATA LOOKUPS AND INTERNAL MAPS ---
@@ -3248,8 +2801,8 @@ function _updateBpoConfigFromAudit(ss, blueprints) {
       if (typeNameIdx !== -1) appendRow[typeNameIdx] = bpName;
       if (tierColIndex !== -1) appendRow[tierColIndex] = tierMap.get(hangarBpId) || "T1";
       appendRow[col.available_bpos] = liveAssetData.bpcCount > 0 ? liveAssetData.bpcCount : liveAssetData.totalPhysicalItems;
-      if (meColIndex !== -1) row[meColIndex] = Math.min(avgMe, 10);
-      if (teColIndex !== -1) row[teColIndex] = Math.min(avgTe, 20);
+      if (meColIndex !== -1) appendRow[meColIndex] = Math.min(avgMe, 10);
+      if (teColIndex !== -1) appendRow[teColIndex] = Math.min(avgTe, 20);
       if (totalRunsIdx !== -1) appendRow[totalRunsIdx] = liveAssetData.totalRuns;
       if (avgRunsIdx !== -1) appendRow[avgRunsIdx] = avgRuns;
       if (totalBpoIdx !== -1) appendRow[totalBpoIdx] = liveAssetData.totalBpoIdx || 0;

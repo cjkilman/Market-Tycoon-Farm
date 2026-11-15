@@ -27,11 +27,10 @@ function cacheAllCorporateAssetsTrigger(ss) {
     ss = SpreadsheetApp.getActiveSpreadsheet();
   }
   try {
-    if (status === 'FINALIZING') {
-      log.info("Trigger: Job is in FINALIZING state. Dispatching finalizer.");
+    if (status === 'FINALIZING' || status === 'SWAPPING') {
+      log.info(`Trigger: Job is in ${status} state. Dispatching finalizer.`);
       const finalizerName = 'finalizeAssetCacheJob';
 
-      // Pass the lock's success/failure state up
       const result = executeWithTryLock(finalizeAssetCacheJob, finalizerName);
       return result !== false;
     }
@@ -39,13 +38,10 @@ function cacheAllCorporateAssetsTrigger(ss) {
     const workerName = 'cacheAllCorporateAssetsWorker';
     const result = executeWithTryLock(cacheAllCorporateAssetsWorker, workerName);
 
-    // If the lock was busy, result === false, so we return false to the orchestrator.
-    // If the worker successfully ran, it returns true.
     return result !== false;
 
   } catch (e) {
     log.warn(`Trigger failed to dispatch worker: ${e.message}`);
-    // Return FALSE so the orchestrator immediately retries next tick
     return false;
   }
 }
@@ -156,8 +152,9 @@ function cacheAllCorporateAssetsWorker(ss) {
 
     let currentStep = SCRIPT_PROP.getProperty(PROP_KEY_STEP);
 
-    if (currentStep === 'FINALIZING') {
-      workerLog.info(`[Worker] Job is currently FINALIZING. Exiting safely.`);
+    // FIX: Explicitly handle SWAPPING so it exits cleanly instead of throwing warnings
+    if (currentStep === 'FINALIZING' || currentStep === 'SWAPPING') {
+      workerLog.info(`[Worker] Job is currently ${currentStep}. Exiting safely to let finalizer complete.`);
       return true;
     }
 
@@ -200,29 +197,22 @@ function cacheAllCorporateAssetsWorker(ss) {
       // THE DIFF CHECK (UI STUTTER FIX)
       // ========================================================================
       try {
-        // 1. Sort the incoming ESI data by item_id (Index 2) for a deterministic comparison
         const headers = allAssets[0];
         const rawData = allAssets.slice(1);
         rawData.sort((a, b) => (a[2] > b[2] ? 1 : -1));
 
-        // Reassemble the sorted array
         allAssets = [headers, ...rawData];
 
-        // 2. Fetch the current live hangar sheet
         const liveSheet = ss_anchor.getSheetByName(CACHE_SHEET_NAME);
         if (liveSheet) {
-          // Fast bounds check before pulling heavy data
           const liveLastRow = liveSheet.getLastRow();
           let isDifferent = false;
 
-          // 3. Fast-Fail Length Check
           if (liveLastRow !== allAssets.length) {
             isDifferent = true;
           } else {
-            // 4. Deep Row-by-Row Comparison
-            // Only pull live data into memory if we know the row counts match
             const liveData = liveSheet.getRange(1, 1, liveLastRow, allAssets[0].length).getValues();
-            for (let i = 1; i < allAssets.length; i++) { // Skip headers, start at index 1
+            for (let i = 1; i < allAssets.length; i++) {
               if (liveData[i].join('|') !== allAssets[i].join('|')) {
                 isDifferent = true;
                 break;
@@ -230,12 +220,11 @@ function cacheAllCorporateAssetsWorker(ss) {
             }
           }
 
-          // 5. ABORT IF IDENTICAL
           if (!isDifferent) {
             workerLog.info(`[Worker] Diff Check: Hangar is unchanged. Aborting write to prevent UI stutter.`);
             SCRIPT_PROP.deleteProperty(PROP_KEY_STEP);
             if (typeof deleteTriggersByName === 'function') deleteTriggersByName(funcName);
-            return true; // The script completely exits!
+            return true;
           } else {
             workerLog.info(`[Worker] Diff Check: Changes detected. Proceeding to Atomic Swap.`);
           }
@@ -314,11 +303,9 @@ function cacheAllCorporateAssetsWorker(ss) {
         SCRIPT_PROP.deleteProperty(PROP_KEY_CHUNK_SIZE);
         SCRIPT_PROP.deleteProperty(PROP_KEY_WRITE_INDEX);
 
-        // Explicit memory dump
         allRowsToWrite = null;
         cachedJson = null;
 
-        // Give V8 two seconds to clear the heap before talking to the Trigger API
         Utilities.sleep(2000);
 
         deleteTriggersByName('finalizeAssetCacheJob');
@@ -331,13 +318,9 @@ function cacheAllCorporateAssetsWorker(ss) {
         const reason = writeResult.error ? writeResult.error : "Predictive Bailout";
 
         if (writeResult.error) {
-          // CRITICAL FIX: A Google timeout rolls back the entire batch.
-          // Resuming from nextBatchIndex leaves a massive blank hole.
-          // We MUST abort the partial run and start fresh.
           workerLog.error(`[Worker] Hard failure (${reason}). Forcing NEW_RUN to prevent ledger corruption.`);
           SCRIPT_PROP.deleteProperty(PROP_KEY_WRITE_INDEX);
           
-          // Halve the chunk size to prevent another timeout on the fresh run
           let currentChunk = writeResult.state?.config?.currentChunkSize || nitro.MIN_CHUNK_SIZE;
           let nextChunkSize = Math.max(nitro.MIN_CHUNK_SIZE, Math.floor(currentChunk / 2));
           SCRIPT_PROP.setProperty(PROP_KEY_CHUNK_SIZE, nextChunkSize.toString());
@@ -350,7 +333,6 @@ function cacheAllCorporateAssetsWorker(ss) {
           return true;
         }
 
-        // Predictive Bailouts stopped cleanly and CAN safely resume
         workerLog.warn(`[Worker] Interrupted (${reason}). Rescheduling to RESUME.`);
         const nextIndex = writeResult.state.nextBatchIndex.toString();
         const nextChunkSize = writeResult.state.config.currentChunkSize.toString();
@@ -372,14 +354,14 @@ function cacheAllCorporateAssetsWorker(ss) {
       }
     }
 
-    if (currentStep !== 'NEW_RUN' && currentStep !== 'FETCHED' && currentStep !== 'WRITING' && currentStep !== 'FINALIZING') {
+    // FIX: Added 'SWAPPING' to the exclusion check so it doesn't log false warnings
+    if (currentStep !== 'NEW_RUN' && currentStep !== 'FETCHED' && currentStep !== 'WRITING' && currentStep !== 'FINALIZING' && currentStep !== 'SWAPPING') {
       workerLog.warn(`[Worker] Unhandled state encountered: '${currentStep}'. Job may be stuck.`);
     }
 
-    return true; // Explicitly signal success to lockAcquired
-  }, funcName, 15000); // 15-second tryLock timeout
+    return true; 
+  }, funcName, 15000); 
 
-  // Safely trigger the retry ONLY if the lock genuinely failed to acquire
   if (lockAcquired === false) {
     console.warn(`[Worker] Skipping execution of ${funcName}: Script Lock was busy. Rescheduling retry...`);
     const retryDelayMs = (typeof RESCHEDULE_DELAY_MS !== 'undefined') ? RESCHEDULE_DELAY_MS : 30000;
@@ -403,7 +385,8 @@ function updateHangarNamedRanges(ss) {
   const hangars = [
     { sheetName: "MarketStorage", rangeName: "NR_WAREHOUSE_HANGAR", numColumns: 4 },
     { sheetName: "MaterialHangar", rangeName: "NR_MATERIAL_HANGAR", numColumns: 3 },
-    { sheetName: "CorpWarehouseStock", rangeName: "warehouse_unfiltered", numColumns: 8 }
+    { sheetName: "CorpWarehouseStock", rangeName: "warehouse_unfiltered", numColumns: 8 },
+    { sheetName: "Delivery Hanger", rangeName: "NR_DELIVERIES_HANGARS", numColumns: 3 }
   ];
 
   hangars.forEach(hangar => {

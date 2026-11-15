@@ -90,6 +90,88 @@ function _getColIndexMap(headers, names) {
   return map;
 }
 
+/**
+ * In-Memory Execution Cache for MACD Radar
+ * Prevents redundant spreadsheet calls when multiple scripts run in sequence.
+ */
+var _globalMacdCache = null;
+
+/**
+ * Universal MACD (Momentum) Radar Map
+ * Pulls trailing averages from a ledger (default: NR_BLENDED_COST) 
+ * and calculates the current market velocity for every item.
+ */
+function getMACDMap(ss, rangeName = "NR_BLENDED_COST") {
+  // 1. CHECK CACHE: If we already built the map during this script run, return it instantly.
+  if (_globalMacdCache !== null) {
+    return _globalMacdCache;
+  }
+
+  if (!ss) ss = SpreadsheetApp.getActiveSpreadsheet();
+  const macdMap = new Map();
+
+  try {
+    const range = ss.getRangeByName(rangeName);
+    if (!range) return macdMap; 
+
+    const data = range.getValues();
+    if (data.length < 2) return macdMap;
+
+    const headers = data[0].map(h => String(h).toLowerCase().trim());
+    
+    // Dynamically grab columns
+    const cId = headers.indexOf("type_id");
+    const c3d = headers.indexOf("unit_3d");
+    const c7d = headers.indexOf("unit_7d");
+    const c30d = headers.indexOf("unit_30d");
+
+    const clean = (v) => (typeof v === 'number') ? v : parseFloat(String(v || 0).replace(/[^0-9.-]/g, '')) || 0;
+
+    if (cId > -1 && c3d > -1 && c7d > -1 && c30d > -1) {
+      for (let i = 1; i < data.length; i++) {
+        const typeId = Number(data[i][cId]);
+        if (!typeId) continue;
+
+        const p3 = clean(data[i][c3d]);
+        const p7 = clean(data[i][c7d]);
+        const p30 = clean(data[i][c30d]);
+
+        let isSpiking = false;
+        let isCrashing = false;
+        let trend = "STABLE";
+
+        // MACD Curve Math
+        if (p3 > 0 && p7 > 0 && p30 > 0) {
+          if (p3 > p7 && p7 > p30) {
+            isSpiking = true;
+            trend = "SPIKING";
+          } else if (p3 < p7 && p7 < p30) {
+            isCrashing = true;
+            trend = "CRASHING";
+          }
+        }
+
+        macdMap.set(typeId, { 
+          p3: p3, 
+          p7: p7, 
+          p30: p30, 
+          isSpiking: isSpiking, 
+          isCrashing: isCrashing, 
+          trend: trend 
+        });
+      }
+    }
+    
+    // 2. SAVE TO CACHE: Store the finished map in memory before returning it.
+    _globalMacdCache = macdMap;
+    
+  } catch (e) {
+    console.error(`[MACD Engine] Failed to build map for ${rangeName}: ` + e);
+  }
+
+  return macdMap;
+}
+
 function executeBloatTrim() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const sheets = ss.getSheets();
@@ -893,23 +975,32 @@ function manualEmergencyReset() {
 }
 
 function guardedSheetTransaction(fn, timeoutMs) {
-  const lock = LockService.getDocumentLock();
+  const lock = LockService.getScriptLock();
   let acquiredHere = false;
 
-  // If we don't already hold the lock in this execution context, try to acquire it
   if (!lock.hasLock()) {
-    if (!lock.tryLock(timeoutMs || 5000)) {
+    if (!lock.tryLock(timeoutMs || 10000)) {
       return { success: false, error: "Lock Conflict: Script is currently busy." };
     }
     acquiredHere = true;
   }
 
   try {
-    return { success: true, state: fn() };
+    const result = fn();
+    
+    // TRAP FIXED: If the inner function returned an explicit failure object, propagate it!
+    if (result && typeof result === 'object' && result.success === false) {
+      return { 
+        success: false, 
+        error: result.error || result.errorMessage || "Inner transaction returned failure.",
+        state: result 
+      };
+    }
+
+    return { success: true, state: result };
   } catch (e) {
     return { success: false, error: e.message };
   } finally {
-    // Only release the lock if we were the ones who successfully acquired it in this block
     if (acquiredHere) {
       lock.releaseLock();
     }

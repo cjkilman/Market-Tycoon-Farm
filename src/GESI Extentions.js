@@ -309,7 +309,6 @@ function Feed_Journal_To_Buffer(ss, bufferSheet) {
     return { success: true, rowsAdded: 0, error: null };
   }
 
-  // Accept passed sheet, or fall back to finding it if run manually
   ss = ss || SpreadsheetApp.getActiveSpreadsheet();
   bufferSheet = bufferSheet || ss.getSheetByName("_Internal_Ledger_Buffer");
   if (!bufferSheet) {
@@ -317,7 +316,6 @@ function Feed_Journal_To_Buffer(ss, bufferSheet) {
     return { success: false, rowsAdded: 0, error: "Missing _Internal_Ledger_Buffer sheet." };
   }
 
-  // 1. Quota Circuit Breaker
   if (ESI.isLocked()) {
     log.error("Sync aborted: ESI Circuit Locked.");
     return { success: false, rowsAdded: 0, error: "ESI Circuit Locked." };
@@ -327,7 +325,6 @@ function Feed_Journal_To_Buffer(ss, bufferSheet) {
   const authClient = GESI.getClient(authToon);
   let lastProcessedId = Number(SCRIPT_PROP.getProperty(LAST_JOURNAL_KEY) || 0);
 
-  // 2. ESI Module Integration
   const service = ESI.forEndpoint(authClient, 'corporations_corporation_wallets_division_journal', {
     onLock: () => SCRIPT_PROP.setProperty('DAILY_QUOTA_EXHAUSTED', 'true')
   });
@@ -340,13 +337,12 @@ function Feed_Journal_To_Buffer(ss, bufferSheet) {
       SCRIPT_PROP.setProperty(CACHE_KEY, new Date(expHeader).getTime().toString());
     }
   }
-  // 3. Centralized Error Handling
+
   if (result.error) {
     log.error(`ESI Module Failure: ${result.error}`);
     return { success: false, rowsAdded: 0, error: result.error };
   }
 
-  // 4. Process Data
   let newEntries = (Array.isArray(result.data) ? result.data : [])
     .filter(j => j.id > lastProcessedId && j.ref_type !== 'market_escrow');
 
@@ -355,7 +351,6 @@ function Feed_Journal_To_Buffer(ss, bufferSheet) {
     return { success: true, rowsAdded: 0, error: null };
   }
 
-  // 5. Sort and Map to Buffer Rows
   newEntries.sort((a, b) => a.id - b.id);
   const NOW = new Date().getTime();
 
@@ -365,11 +360,9 @@ function Feed_Journal_To_Buffer(ss, bufferSheet) {
     NOW
   ]);
 
-  // 6. Commit to Sheet
   const startRow = Math.max(2, bufferSheet.getLastRow() + 1);
   bufferSheet.getRange(startRow, 1, bufferRows.length, 3).setValues(bufferRows);
 
-  // 7. Update Anchor
   SCRIPT_PROP.setProperty(LAST_JOURNAL_KEY, String(newEntries[newEntries.length - 1].id));
 
   log.info(`Parked ${bufferRows.length} new valid journal entries in the Waiting Room.`);
@@ -388,7 +381,6 @@ function Feed_Transactions_To_Buffer(ss, bufferSheet) {
     return { success: true, rowsAdded: 0, error: null };
   }
 
-  // Accept passed sheet, or fall back
   ss = ss || SpreadsheetApp.getActiveSpreadsheet();
   bufferSheet = bufferSheet || ss.getSheetByName("_Internal_Ledger_Buffer");
   if (!bufferSheet) {
@@ -396,7 +388,6 @@ function Feed_Transactions_To_Buffer(ss, bufferSheet) {
     return { success: false, rowsAdded: 0, error: "Missing _Internal_Ledger_Buffer sheet." };
   }
 
-  // Check circuit state before attempting network I/O
   if (ESI.isLocked()) {
     log.error("Sync aborted: ESI Circuit Locked.");
     return { success: false, rowsAdded: 0, error: "ESI Circuit Locked." };
@@ -405,7 +396,6 @@ function Feed_Transactions_To_Buffer(ss, bufferSheet) {
   const authToon = getCorpAuthChar(ss);
   const lastProcessedId = Number(SCRIPT_PROP.getProperty(LAST_TXN_KEY) || 0);
 
-  // UPGRADE: Utilize ESI module
   const authClient = GESI.getClient(authToon);
   const service = ESI.forEndpoint(authClient, 'corporations_corporation_wallets_division_transactions', {
     onLock: () => log.error("Quota lock triggered during Transaction fetch.")
@@ -418,7 +408,7 @@ function Feed_Transactions_To_Buffer(ss, bufferSheet) {
       SCRIPT_PROP.setProperty(CACHE_KEY, new Date(expHeader).getTime().toString());
     }
   }
-  // Handle errors
+
   if (result.error) {
     if (result.error === "LOCKED") {
       SCRIPT_PROP.setProperty('DAILY_QUOTA_EXHAUSTED', 'true');
@@ -427,7 +417,6 @@ function Feed_Transactions_To_Buffer(ss, bufferSheet) {
     return { success: false, rowsAdded: 0, error: result.error };
   }
 
-  // Process data
   let newTxns = (Array.isArray(result.data) ? result.data : [])
     .filter(t => t.transaction_id > lastProcessedId);
 
@@ -467,14 +456,12 @@ function processInternalBuffer(ss) {
     return;
   }
 
-  // Single bulk read
   const rawRange = bufferSheet.getRange(2, 1, lastRow - 1, 3);
   const data = rawRange.getValues();
 
   const pending = new Map();
   const parsedRows = [];
 
-  // --- 1. SINGLE-PARSE & GROUPING PHASE ---
   for (let i = 0; i < data.length; i++) {
     const row = data[i];
     if (!row[0]) continue;
@@ -517,12 +504,11 @@ function processInternalBuffer(ss) {
     }
   }
 
-  // --- 2. PROCESSING PHASE ---
   const sells = [];
   const buys = [];
   const processedIds = new Set();
   const LEDGER_KEYS = ['date', 'type_id', 'source', 'contract_id', 'char'];
-  const ONE_HOUR_MS = 60 * 60 * 1000;
+  const ONE_HOUR_MS = 60 * 60 * 1000; // 1 Minute Escrow Timer
   const CURRENT_TIME = Date.now();
 
   pending.forEach((p, id) => {
@@ -542,31 +528,22 @@ function processInternalBuffer(ss) {
       char: "Corp Wallet"
     };
 
-    // PATH A: Perfect Journal Match
     if (p.journalFound) {
       const isCorpPurchase = (p.journalAmount <= 0);
       if (isCorpPurchase) buys.push(ledgerObj);
       else sells.push(ledgerObj);
 
       processedIds.add(String(id));
-    }
-    // PATH B: THE FALLBACK (Escrow / Aggregation bypass)
-    else {
-      // How long has this transaction been waiting in the buffer?
+    } else {
       const timeWaiting = CURRENT_TIME - p.ts;
-
-      // If it's been waiting over an hour, the Journal entry isn't coming.
-      // Since sell orders don't use escrow, a missing journal entry on a buy book (is_buy === true) 
-      // means it was 100% funded by your market_escrow lockup.
       if (timeWaiting > ONE_HOUR_MS && p.tx.is_buy === true) {
         buys.push(ledgerObj);
         processedIds.add(String(id));
-        // Optional: log.info(`Fallback triggered: Forced TX ${id} to Material Ledger.`);
+        log.info(`Fallback triggered: Forced TX ${id} to Material Ledger.`);
       }
     }
   });
 
-  // --- 3. UPSERT & HIGH-SPEED CLEANUP ---
   let needsWakeUp = false;
   try {
     if (typeof pauseSheet === 'function') needsWakeUp = pauseSheet(ss);
@@ -574,7 +551,7 @@ function processInternalBuffer(ss) {
     if (sells.length > 0) ML.forSheet("Sales_Ledger").upsert(LEDGER_KEYS, sells, true, false);
     if (buys.length > 0) ML.forSheet("Material_Ledger").upsert(LEDGER_KEYS, buys, true, false);
 
-    const MAX_AGE_MS = 3 * 24 * 60 * 60 * 1000; // 3 Days
+    const MAX_AGE_MS = 3 * 24 * 60 * 60 * 1000; // 3 Days Garbage Collector
     const NOW = Date.now();
     const remainingRows = [];
 
@@ -1844,11 +1821,11 @@ function syncContracts(ss, charIdMap, forceRefresh = false, holdAnesthesia = fal
   const corpService = ESI.forEndpoint(corpClient, EP_LIST_CORP);
 
   // --- THE FIX: Load the chunked State Tracker instead of LAST_CID ---
-  const contractStatesStr = typeof _getAndDechunk_Permanent === 'function' 
-    ? (_getAndDechunk_Permanent('CONTRACT_STATES') || '{}') 
+  const contractStatesStr = typeof _getAndDechunk_Permanent === 'function'
+    ? (_getAndDechunk_Permanent('CONTRACT_STATES') || '{}')
     : '{}';
   let contractStates = {};
-  try { contractStates = JSON.parse(contractStatesStr); } catch(e) {}
+  try { contractStates = JSON.parse(contractStatesStr); } catch (e) { }
 
   const n = (v) => Number(v) || 0;
   const s = (v) => String(v || '');
@@ -1935,7 +1912,7 @@ function syncContracts(ss, charIdMap, forceRefresh = false, holdAnesthesia = fal
   const itemRequests = [];
   const validTuples = [];
   const toxicStatuses = ['deleted', 'expired', 'cancelled', 'rejected', 'failed'];
-  const processedCids = new Set(); 
+  const processedCids = new Set();
 
   for (const tuple of allTuples) {
     const cid = _toIntOrNull(tuple.c.contract_id);
@@ -1960,7 +1937,7 @@ function syncContracts(ss, charIdMap, forceRefresh = false, holdAnesthesia = fal
     });
 
     validTuples.push(tuple);
-    processedCids.add(cid); 
+    processedCids.add(cid);
   }
 
   // --- PASS 4: ITEM FETCHING & STRICT STRING DATE FORMATTING ---
@@ -1969,7 +1946,7 @@ function syncContracts(ss, charIdMap, forceRefresh = false, holdAnesthesia = fal
 
   validTuples.forEach(tuple => {
     const c = tuple.c;
-    
+
     const rawDate = c.date_completed || c.dateCompleted || c.date_accepted || c.dateAccepted || c.date_issued || c.dateIssued;
     let formattedDate = "";
     if (rawDate) {
@@ -1978,7 +1955,7 @@ function syncContracts(ss, charIdMap, forceRefresh = false, holdAnesthesia = fal
         formattedDate = parsed.toISOString().substring(0, 19).replace('T', ' ');
       }
     }
-    
+
     outC_Combined.push([
       tuple.ch, n(c.contract_id), s(c.type), s(c.status), n(c.issuer_id), n(c.acceptor_id),
       formattedDate, _isoDate(c.date_expired || c.dateExpired), n(c.price), n(c.reward),
@@ -1990,7 +1967,7 @@ function syncContracts(ss, charIdMap, forceRefresh = false, holdAnesthesia = fal
     log.info(`[FETCHING] CID ${req.cid} via ${req.endpoint} for ${req.attributedChar}`);
     let specificClient = GESI.getClient(req.char);
     let itemService = ESI.forEndpoint(specificClient, req.endpoint);
-    
+
     let res = itemService.get({ contract_id: req.cid, _cb: Date.now() + Math.random() });
 
     if ((!res.data || res.data.length <= 1) && req.acceptor_id) {
@@ -2031,20 +2008,20 @@ function syncContracts(ss, charIdMap, forceRefresh = false, holdAnesthesia = fal
     if (outI_Combined.length > 0) {
       _appendData_(getOrCreateSheet(ss, CONTRACT_ITEMS_RAW_SHEET, hdrI), hdrI, outI_Combined);
     }
-    
+
     // SAVE STATES: Update dictionary with newly verified statuses
     validTuples.forEach(t => {
       if (t.c.contract_id) contractStates[String(t.c.contract_id)] = String(t.c.status).toLowerCase();
     });
-    
+
     // Keep only the 1500 newest active contracts to prevent property bloat
     if (typeof _chunkAndPut_Permanent === 'function') {
-        const stateKeys = Object.keys(contractStates).sort((a,b) => Number(b) - Number(a));
-        const trimmedStates = {};
-        stateKeys.slice(0, 1500).forEach(k => trimmedStates[k] = contractStates[k]);
-        _chunkAndPut_Permanent('CONTRACT_STATES', JSON.stringify(trimmedStates));
+      const stateKeys = Object.keys(contractStates).sort((a, b) => Number(b) - Number(a));
+      const trimmedStates = {};
+      stateKeys.slice(0, 1500).forEach(k => trimmedStates[k] = contractStates[k]);
+      _chunkAndPut_Permanent('CONTRACT_STATES', JSON.stringify(trimmedStates));
     }
-    
+
     // Purge the old, broken anchor
     SCRIPT_PROP.deleteProperty(PROP_KEY_LAST_CONTRACT_ID);
 
@@ -2066,14 +2043,14 @@ function _isoDate(d) {
 function _getAttributedChar(tuple, idNameMap) {
   // Try to resolve the actual participant using the Corp Roster ID Map
   if (idNameMap) {
-      let accId = String(tuple.c.acceptor_id || '');
-      let issId = String(tuple.c.issuer_id || '');
-      
-      // Prioritize the Acceptor, fallback to the Issuer
-      if (accId && idNameMap[accId]) return idNameMap[accId];
-      if (issId && idNameMap[issId]) return idNameMap[issId];
+    let accId = String(tuple.c.acceptor_id || '');
+    let issId = String(tuple.c.issuer_id || '');
+
+    // Prioritize the Acceptor, fallback to the Issuer
+    if (accId && idNameMap[accId]) return idNameMap[accId];
+    if (issId && idNameMap[issId]) return idNameMap[issId];
   }
-  
+
   // Ultimate Fallback
   return tuple.ch;
 }
@@ -2199,7 +2176,7 @@ function _routeContractsToLedger(ss, charIdMap, dataObj, isSale, holdAnesthesia)
     }
 
     const items = Array.from(itemsByCid[cid].values());
-    
+
     const rawRouterDate = rowC[colC.date_issued];
     let issued = "";
     if (rawRouterDate) {
@@ -2656,7 +2633,7 @@ function rebuildContractUnitCosts(ss, items, priceMap, holdAnesthesia) {
   const fallbackMap = _getContractPricesCached(ss, Array.from(allUniqueTids));
   const outRows = [];
 
- for (const [cid, itemMap] of itemsByCid.entries()) {
+  for (const [cid, itemMap] of itemsByCid.entries()) {
     const meta = priceMap.get(cid);
     if (!meta) continue;
 
@@ -2696,7 +2673,7 @@ function rebuildContractUnitCosts(ss, items, priceMap, holdAnesthesia) {
     const pricePerRefUnit = (totalReferenceValue > 0) ? (adjustedContractValue / totalReferenceValue) : 0;
     const simpleVolumeSplit = (itemsArr.length > 0) ? (adjustedContractValue / itemsArr.length) : 0;
 
-   itemsArr.forEach(item => {
+    itemsArr.forEach(item => {
       let unitCost = 0;
 
       if (item.isDamagedTrash) {
@@ -2704,7 +2681,7 @@ function rebuildContractUnitCosts(ss, items, priceMap, holdAnesthesia) {
       } else if (totalContractValue <= 0) {
         // THE 0-ISK FIX: If it's a free internal transfer, inherit the current Blended Cost
         // This prevents massive 0-ISK transfers from crashing the weighted averages
-        unitCost = item.resolvedPrice; 
+        unitCost = item.resolvedPrice;
       } else if (allocMode === 'REF' && totalReferenceValue > 0 && item.resolvedPrice > 0) {
         unitCost = item.resolvedPrice * pricePerRefUnit;
       } else {
@@ -2731,7 +2708,7 @@ function rebuildContractUnitCosts(ss, items, priceMap, holdAnesthesia) {
     if (!holdAnesthesia && typeof pauseSheet === 'function') needsWakeUp = pauseSheet(ss);
 
     const MaterialLedger = ML.forSheet(LEDGER_BUY_SHEET);
-   const result = MaterialLedger.upsert(LEDGER_KEYS, outRows, holdAnesthesia, true)
+    const result = MaterialLedger.upsert(LEDGER_KEYS, outRows, holdAnesthesia, true)
 
     const appendedCount = result.appended || 0;
     const upsertedCount = result.upserted || 0;
@@ -2811,14 +2788,14 @@ function runContractLedgerPhase(ss, startTime) {
 
   try {
     const charIdMap = _charIdMap(ss);
-    
+
     // Pass holdAnesthesia = true so syncContracts doesn't pulse
     const syncResult = syncContracts(ss, charIdMap, false, true);
 
     if (syncResult.contracts > 0) {
       log.info(`Sync found ${syncResult.contracts} NEW contracts.`);
 
-     
+
 
       // 2. Route Data (All intermediate summaries are skipped)
       if (syncResult.buyData.contracts.length > 0) {
@@ -2900,14 +2877,14 @@ function fixBackdatedContract() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const sh = ss.getSheetByName('Material_Ledger');
   const data = sh.getDataRange().getValues();
-  
+
   const h = data[0].map(h => String(h).trim().toLowerCase());
   const dateCol = h.indexOf('date');
   const cidCol = h.indexOf('contract_id');
-  
+
   let updated = 0;
   // Get today's timestamp formatted for the ledger
-  const today = new Date().toISOString().substring(0, 19).replace('T', ' '); 
+  const today = new Date().toISOString().substring(0, 19).replace('T', ' ');
 
   for (let i = 1; i < data.length; i++) {
     if (String(data[i][cidCol]) === '236024746') {
@@ -2915,7 +2892,7 @@ function fixBackdatedContract() {
       updated++;
     }
   }
-  
+
   sh.getDataRange().setValues(data);
   console.log(`Updated ${updated} items for Matrix to today's date.`);
 }
@@ -2923,23 +2900,23 @@ function wipeCorruptedCorpContracts() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const sh = ss.getSheetByName('Material_Ledger');
   const data = sh.getDataRange().getValues();
-  
+
   const h = data[0].map(h => String(h).trim().toLowerCase());
   const cidCol = h.indexOf('contract_id');
   const charCol = h.indexOf('char');
-  
+
   let deleted = 0;
   // Loop backwards to safely delete rows
   for (let i = data.length - 1; i > 0; i--) {
-    if (data[i][charCol] === 'Jason Kilman' && 
-       (String(data[i][cidCol]) === '236262227' || String(data[i][cidCol]) === '236225074')) {
+    if (data[i][charCol] === 'Jason Kilman' &&
+      (String(data[i][cidCol]) === '236262227' || String(data[i][cidCol]) === '236225074')) {
       sh.deleteRow(i + 1);
       deleted++;
     }
   }
-  
+
   console.log(`Wiped ${deleted} corrupted Jason Kilman rows.`);
-  
+
   // Force the script to re-fetch them correctly
-  resetContractSync(); 
+  resetContractSync();
 }

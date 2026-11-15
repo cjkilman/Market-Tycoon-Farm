@@ -401,7 +401,7 @@ function NUKE_LOADING_ISSUES(forceRefresh = false, providedSS = null) {
  * ROI TARGET: Bottom Buy Price calculates based on A9 Minimal Margin floor.
  * SWEEP TARGET: Grabs high-margin items meeting or exceeding B9 threshold (30%+).
  * FILTER: Never shows losses. Stagnant items bypass margins only if liquidate is Checked.
- * MOMENTUM: Scales margins using ESI-fed 5d/30d raw volume data.
+ * MOMENTUM: Uses MACD memory cache to identify SPIKES and CRASHES for tactical dumping.
  */
 function generateDumpToBuyOrder(ss, fullData) {
   const TARGET_SHEET = 'Dump to Buy';
@@ -414,9 +414,12 @@ function generateDumpToBuyOrder(ss, fullData) {
 
   const clean = (v) => (typeof v === 'number') ? v : parseFloat(String(v || 0).replace(/[^0-9.-]/g, '')) || 0;
 
-  // --- 1. FETCH MARKET SETTINGS (Named Range) ---
+  // --- 1. FETCH MARKET SETTINGS & MACD RADAR ---
   const settingsMap = typeof getMarketSettingsMap === 'function' ? getMarketSettingsMap(ss) : new Map();
   const epsPrice = settingsMap.get("EPS_PRICE") || 0.01;
+  
+  // Fire up the memory-cached MACD radar for the entire sheet
+  const macdMap = typeof getMACDMap === 'function' ? getMACDMap(ss) : new Map();
 
   // --- 2. DYNAMIC PARAMETER SCANNER ---
   const parseMargin = (val, fallback) => {
@@ -454,14 +457,13 @@ function generateDumpToBuyOrder(ss, fullData) {
     }
   }
 
-  // Fee + Tax overhead (Corrected subtraction multiplier for EVE mechanics)
-  let fee = 0.01;
+  // Fee + Tax overhead
   let tax = 0.036;
   try {
-    fee = ss.getRangeByName("FEE_RATE")?.getValue() || 0.01;
     tax = ss.getRangeByName("TAX_RATE")?.getValue() || 0.036;
   } catch (e) { }
-  // IMMEDATE SELL TO BUY ORDER = NO BROKER FEE. TAX ONLY.
+  
+  // IMMEDIATE SELL TO BUY ORDER = NO BROKER FEE. TAX ONLY.
   const netMultiplier = 1 - Number(tax);
 
   // --- 3. CORP SAFETY CHECK ---
@@ -511,9 +513,7 @@ function generateDumpToBuyOrder(ss, fullData) {
     buildNow: headers.indexOf("Manufacturing Projected Unit Cost"),
     maxBuy: headers.indexOf("Hub Buy Price"),
     whQty: headers.indexOf("Warehouse Qty"),
-    signal: headers.indexOf("Signal"),
-    sales30d: headers.indexOf("30d Sales"),
-    sales5d: headers.indexOf("5d Sales")
+    signal: headers.indexOf("Signal")
   };
 
   const rawData = sourceData.slice(1);
@@ -536,7 +536,6 @@ function generateDumpToBuyOrder(ss, fullData) {
 
     // PATCHED: Custom Effective Cost (Tycoon Override) takes absolute priority over API projection
     let realityFloor = (effCost > epsPrice) ? effCost : ((buildNow > 0) ? buildNow : 0);
-
     if (realityFloor === 0 || hubBuy < epsPrice) continue;
 
     // Bottom Buy calculates the price needed to hit your A9 baseline floor
@@ -546,20 +545,39 @@ function generateDumpToBuyOrder(ss, fullData) {
     // PATCHED MARGIN: Pure tax-adjusted financial reality using the true net multiplier
     const margin = ((hubBuy * netMultiplier) - realityFloor) / realityFloor;
 
-    // --- FILTERING LOGIC ---
+    // --- FILTERING LOGIC & HYBRID MACD ---
     let passesFilter = false;
     let trendOutput = signal || "-";
+    
+    let isSpiking = false;
+    let isCrashing = false;
+    if (macdMap.has(typeId)) {
+      const radar = macdMap.get(typeId);
+      isSpiking = radar.isSpiking;
+      isCrashing = radar.isCrashing;
+    }
 
     const isStagnant = signal.includes("STAGNANT") || signal.includes("NO VOLUME");
+    
+    // 1. DEAD STOCK / LIQUIDATION OVERRIDE
     if (isStagnant && liquidateStagnant) {
       if (margin >= 0) {
         passesFilter = true;
-        trendOutput = "STAGNANT (LIQUIDATING)";
+        trendOutput = "DEAD STOCK (BAILOUT)";
       }
     } else {
-      // SWEEP TRIGGER: Only grab items hitting B9 (30% or more)
+      // 2. SWEEP TRIGGER: Hits B9 (30%+)
       if (margin >= filterMaxMargin) {
         passesFilter = true;
+        
+        // HYBRID TACTICAL LABELS
+        if (isSpiking) {
+          trendOutput = "SPIKING (TAX TRADERS)";
+        } else if (isCrashing) {
+          trendOutput = "CRASHING (LIQUIDATE)";
+        } else {
+          trendOutput = "HEALTHY (DUMP)";
+        }
       }
     }
 
@@ -572,7 +590,6 @@ function generateDumpToBuyOrder(ss, fullData) {
       if (marketCap > 0) {
         dumpQty = Math.min(warehouseQty, marketCap);
       } else if (isStagnant && liquidateStagnant) {
-        // Only bypass the volume cap for 0-velocity items if B28 is explicitly turned ON
         dumpQty = warehouseQty;
       };
 
@@ -597,15 +614,15 @@ function generateDumpToBuyOrder(ss, fullData) {
 
   const START_ROW = 5;
   const initialMaxRows = sheet.getMaxRows();
-
   const neededRows = START_ROW + dumpResults.length - 1;
+  
   if (neededRows > initialMaxRows) {
     sheet.insertRowsAfter(initialMaxRows, neededRows - initialMaxRows);
   }
 
   const currentMaxRows = sheet.getMaxRows();
   if (currentMaxRows >= START_ROW) {
-    sheet.getRange(START_ROW, 3, currentMaxRows - (START_ROW - 1), 9).clearContent();
+    sheet.getRange(START_ROW, 3, currentMaxRows - START_ROW + 1, 9).clearContent();
   }
 
   if (dumpResults.length > 0) {
