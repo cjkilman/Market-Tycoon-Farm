@@ -939,13 +939,6 @@ function _fetchProcessedLootData() {
   }
 }
 
-
-function _isoDate(d) {
-  if (!d) return ""; // Do not hallucinate 'Now' for blank ESI dates
-  const validDate = new Date(d);
-  return !isNaN(validDate.getTime()) ? validDate : "";
-}
-
 function FORCE_RESCAN_LAST_YEAR() {
   const SCRIPT_PROP = PropertiesService.getScriptProperties();
   const LAST_TXN_KEY = 'CORP_LAST_TRANSACTION_ID';
@@ -967,16 +960,7 @@ function _toIntOrNull(v) {
   return (Number(n) === n && isFinite(n)) ? n : null;
 }
 
-/** Reads a config value from a Named Range, falling back to a default value. */
-function _getNamedOr_(name, fallback) {
-  try {
-    const ss = SpreadsheetApp.getActiveSpreadsheet();
-    const r = ss.getRangeByName(name);
-    if (!r) return fallback;
-    const v = String(r.getValue()).trim();
-    return v !== '' ? v : fallback;
-  } catch (e) { return fallback; }
-}
+
 
 
 // Lookback days resolver (Named Range "LOOKBACK_DAYS" -> default)
@@ -2034,11 +2018,7 @@ function syncContracts(ss, charIdMap, forceRefresh = false, holdAnesthesia = fal
   return { contracts: outC_Combined.length, buyData: { contracts: outC_Combined, items: outI_Combined }, saleData: { contracts: [], items: [] } };
 }
 
-function _isoDate(d) {
-  if (!d) return ""; // Leave blank if ESI didn't provide a date
-  const validDate = new Date(d);
-  return !isNaN(validDate.getTime()) ? validDate : "";
-}
+
 
 function _getAttributedChar(tuple, idNameMap) {
   // Try to resolve the actual participant using the Corp Roster ID Map

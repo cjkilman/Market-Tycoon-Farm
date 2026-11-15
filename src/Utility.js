@@ -70,24 +70,23 @@ function reportSheetBloat() {
 /**
  * Helper to retrieve indices for Setting/Value columns
  */
-function _getColIndexMap(headers, names) {
-  // SAFETY CHECK: If headers or names are undefined, throw a clear error
-  if (!headers || !Array.isArray(headers)) {
-    throw new Error("_getColIndexMap: 'headers' is empty or invalid. Check the sheet structure.");
+function _getColIndexMap(headers, requiredHeaders) {
+  if (!headers || !Array.isArray(headers) || headers.length === 0) {
+    throw new Error("_getColIndexMap: 'headers' must be a non-empty array.");
   }
-  if (!names || !Array.isArray(names)) {
-    throw new Error("_getColIndexMap: 'names' is empty or invalid.");
+  if (!requiredHeaders || !Array.isArray(requiredHeaders)) {
+    throw new Error("_getColIndexMap: 'requiredHeaders' must be an array.");
   }
-
-  const map = {};
-  names.forEach(name => {
-    const idx = headers.indexOf(name);
-    // If the header isn't found, idx is -1. 
-    // Your code throws an error, which is good, but let's make it clearer.
-    if (idx === -1) throw new Error("Required column header missing in sheet: " + name);
-    map[name] = idx;
-  });
-  return map;
+  const col = {};
+  const lowerCaseHeaders = headers.map(h => String(h || '').toLowerCase().trim());
+  for (const req of requiredHeaders) {
+    const cleanReq = String(req || '').toLowerCase().trim();
+    if (cleanReq === '') continue;
+    const index = lowerCaseHeaders.indexOf(cleanReq);
+    if (index === -1) throw new Error(`CRITICAL: Sheet is missing required column "${req}".`);
+    col[req] = index;
+  }
+  return col;
 }
 
 /**

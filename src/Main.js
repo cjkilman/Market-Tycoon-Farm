@@ -635,15 +635,7 @@ function generateDumpToBuyOrder(ss, fullData) {
   return dumpedSet;
 }
 
-function _getColIndexMap(headers, names) {
-  const map = {};
-  names.forEach(name => {
-    const idx = headers.indexOf(name);
-    if (idx === -1) throw new Error("Column not found: " + name);
-    map[name] = idx;
-  });
-  return map;
-}
+
 
 var overviewDataCache = null;
 

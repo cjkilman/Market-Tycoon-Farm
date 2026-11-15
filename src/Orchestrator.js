@@ -772,31 +772,99 @@ function checkQuotaAndHalt() {
 function runUnifiedTycoonPipeline(ss, startTime) {
   const log = typeof LoggerEx !== 'undefined' ? LoggerEx.withTag('TYCOON_PIPELINE') : console;
   ss = (ss && typeof ss.getSheetByName === 'function') ? ss : SpreadsheetApp.getActiveSpreadsheet();
-  const executionStart = startTime || Date.now();
 
-  log.info('--- Starting Full Unified Tycoon Pipeline (Steps 1-6) ---');
+  const GLOBAL_START_TIME = startTime || Date.now();
+  const TIME_LIMIT = (typeof SOFT_TIME_LIMIT_MS !== 'undefined') ? SOFT_TIME_LIMIT_MS : 240000;
+  const isTimeUp = () => (Date.now() - GLOBAL_START_TIME > TIME_LIMIT);
 
-  try { log.info('Step 1/6: Projected Cost Table...'); generateProjectedCostTable(ss); }
-  catch (e) { log.error('Step 1 Failed.', e); return false; }
+  const SCRIPT_PROP = PropertiesService.getScriptProperties();
+  const PHASE_KEY = 'TYCOON_PIPELINE_PHASE';
+  let phase = parseInt(SCRIPT_PROP.getProperty(PHASE_KEY) || '1', 10);
+  if (isNaN(phase) || phase < 1 || phase > 6) phase = 1;
 
-  try { log.info('Step 2/6: Full BOM Data Calculation...'); generateFullBOMData(ss); }
-  catch (e) { log.error('Step 2 Failed.', e); return false; }
+  log.info(`--- Starting Unified Tycoon Pipeline at Step ${phase}/6 ---`);
 
-  try { log.info('Step 3/6: Reprocessed Value Table...'); generateReprocessedValueTable(ss); }
-  catch (e) { log.error('Step 3 Failed.', e); return false; }
+  let needsWakeUp = false;
 
-  try { log.info('Step 4/6: Pending Reprocessing Yield...'); generatePendingReprocessingYield(ss); }
-  catch (e) { log.error('Step 4 Failed.', e); return false; }
+  try {
+    // Engage anesthesia for Steps 1-5 so intermediate writes don't trigger sheet recalculation cascades
+    if (phase <= 5 && typeof pauseSheet === 'function') {
+      needsWakeUp = pauseSheet(ss);
+    }
 
-  try { log.info('Step 5/6: Calculating Consumption Velocity...'); calculateConsumptionVelocity(ss); }
-  catch (e) { log.error('Step 5 Failed.', e); return false; }
+    // STEP 1
+    if (phase === 1 && !isTimeUp()) {
+      log.info('Step 1/6: Projected Cost Table...');
+      generateProjectedCostTable(ss);
+      phase = 2;
+      SCRIPT_PROP.setProperty(PHASE_KEY, '2');
+    }
 
-  try { log.info('Step 6/6: Consolidated Requirements & Runway...'); generateConsolidatedRequirements(ss); }
-  catch (e) { log.error('Step 6 Failed.', e); return false; }
+    // STEP 2
+    if (phase === 2 && !isTimeUp()) {
+      log.info('Step 2/6: Full BOM Data Calculation...');
+      generateFullBOMData(ss);
+      phase = 3;
+      SCRIPT_PROP.setProperty(PHASE_KEY, '3');
+    }
 
-  const totalTimeSec = ((Date.now() - executionStart) / 1000).toFixed(1);
-  log.info(`--- Pipeline Fully Complete. Total Execution Time: ${totalTimeSec}s ---`);
-  return true;
+    // STEP 3
+    if (phase === 3 && !isTimeUp()) {
+      log.info('Step 3/6: Reprocessed Value Table...');
+      generateReprocessedValueTable(ss);
+      phase = 4;
+      SCRIPT_PROP.setProperty(PHASE_KEY, '4');
+    }
+
+    // STEP 4
+    if (phase === 4 && !isTimeUp()) {
+      log.info('Step 4/6: Pending Reprocessing Yield...');
+      generatePendingReprocessingYield(ss);
+      phase = 5;
+      SCRIPT_PROP.setProperty(PHASE_KEY, '5');
+    }
+
+    // STEP 5
+    if (phase === 5 && !isTimeUp()) {
+      log.info('Step 5/6: Calculating Consumption Velocity...');
+      calculateConsumptionVelocity(ss);
+      phase = 6;
+      SCRIPT_PROP.setProperty(PHASE_KEY, '6');
+    }
+
+    // STEP 6
+    if (phase === 6 && !isTimeUp()) {
+      // Wake sheet before Step 6 so 'Manufaturing Inputs Effective Cost' formulas evaluate live
+      if (needsWakeUp && typeof wakeUpSheet === 'function') {
+        wakeUpSheet(ss);
+        needsWakeUp = false;
+        SpreadsheetApp.flush();
+      }
+
+      log.info('Step 6/6: Consolidated Requirements & Runway...');
+      generateConsolidatedRequirements(ss);
+      phase = 7;
+      SCRIPT_PROP.deleteProperty(PHASE_KEY);
+    }
+
+    if (phase <= 6) {
+      const elapsedSec = ((Date.now() - GLOBAL_START_TIME) / 1000).toFixed(1);
+      log.warn(`Pipeline paused before Step ${phase}/6 due to time limit (${elapsedSec}s elapsed). Will resume on next tick.`);
+      return false;
+    }
+
+    const totalTimeSec = ((Date.now() - GLOBAL_START_TIME) / 1000).toFixed(1);
+    log.info(`--- Pipeline Fully Complete. Total Execution Time: ${totalTimeSec}s ---`);
+    return true;
+
+  } catch (e) {
+    log.error(`Step ${phase}/6 Failed: ${e.message}`, e);
+    return false;
+  } finally {
+    if (needsWakeUp && typeof wakeUpSheet === 'function') {
+      try { wakeUpSheet(ss); } catch (e) { }
+    }
+  }
 }
 
 function trigger_runUnifiedTycoonPipeline() {

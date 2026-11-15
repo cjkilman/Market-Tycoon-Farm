@@ -37,46 +37,6 @@ const LOG_INDUSTRY = (typeof LoggerEx !== 'undefined' ? LoggerEx.withTag('Indust
 // --- LOCAL HELPER: ROBUST NAMED RANGE LOOKUP ---
 // ----------------------------------------------------------------------
 
-function _getNamedOr_(arg1, arg2, arg3) {
-  let ss, name, fallback;
-  if (typeof arg1 === 'object' && arg1 !== null) {
-    ss = arg1; name = arg2; fallback = arg3;
-  } else {
-    ss = SpreadsheetApp.getActiveSpreadsheet(); name = arg1; fallback = arg2;
-  }
-
-  // Guard clauses to prevent exceptions from tripping the debugger
-  if (!ss || typeof ss.getRangeByName !== 'function') {
-    return fallback;
-  }
-  if (!name || typeof name !== 'string') {
-    return fallback;
-  }
-
-  try {
-    const range = ss.getRangeByName(name);
-    if (!range) return fallback;
-    const val = range.getValue();
-    return (val === '' || val === null || val === undefined) ? fallback : val;
-  } catch (e) {
-    return fallback;
-  }
-}
-
-function _getColIndexMap(headers, requiredHeaders) {
-  if (!headers || !Array.isArray(headers) || headers.length === 0) throw new Error("Headers must be a non-empty array.");
-  const col = {};
-  const lowerCaseHeaders = headers.map(h => String(h || '').toLowerCase().trim());
-  for (const req of requiredHeaders) {
-    const cleanReq = String(req || '').toLowerCase().trim();
-    if (cleanReq === '') continue;
-    const index = lowerCaseHeaders.indexOf(cleanReq);
-    if (index === -1) throw new Error(`CRITICAL: Sheet is missing required column "${cleanReq}".`);
-    col[req] = index;
-  }
-  return col;
-}
-
 function _getBpFromProduct(productID, sdeProdMap) {
   if (!sdeProdMap) return null;
   const invertedMap = new Map();
@@ -3539,13 +3499,6 @@ function _getCorporateBlueprintsRaw(forceRefresh) {
 
   _chunkAndPut(cacheKey, JSON.stringify(result.data), ttl);
   return result.data;
-}
-
-function _extractMetric_(row, side, level) {
-  if (!row || !row[side]) return 0;
-  const v = row[side][level];
-  const num = Number(v);
-  return Number.isFinite(num) ? num : 0;
 }
 
 function _updateBpcWacCache(ss) {
