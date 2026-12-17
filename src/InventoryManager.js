@@ -277,6 +277,7 @@ function cacheAllCorporateAssetsWorker(ss) {
 
       const nitro = typeof NITRO_CONFIG !== 'undefined' ? NITRO_CONFIG : { MIN_CHUNK_SIZE: 500 };
 
+      let batchLogs = [];
       let writeState = {
         nextBatchIndex: parseInt(SCRIPT_PROP.getProperty(PROP_KEY_WRITE_INDEX) || '0'),
         ss: ss_anchor,
@@ -285,9 +286,9 @@ function cacheAllCorporateAssetsWorker(ss) {
           ...nitro,
           currentChunkSize: parseInt(SCRIPT_PROP.getProperty(PROP_KEY_CHUNK_SIZE) || nitro.MIN_CHUNK_SIZE)
         },
-        logInfo: (msg) => workerLog.info(msg),
-        logWarn: (msg) => workerLog.warn(msg),
-        logError: (msg) => workerLog.error(msg)
+        logInfo: (msg) => { console.log(msg); batchLogs.push(msg); },
+        logWarn: (msg) => { console.warn(msg); batchLogs.push(msg); },
+        logError: (msg) => { console.error(msg); batchLogs.push(msg); }
       };
       if (writeState.nextBatchIndex === 0) {
         writeState.config.currentChunkSize = nitro.MIN_CHUNK_SIZE;
@@ -296,6 +297,10 @@ function cacheAllCorporateAssetsWorker(ss) {
       workerLog.info(`[Worker] Writing to '${TEMP_SHEET_NAME}' (Index: ${writeState.nextBatchIndex}).`);
 
       const writeResult = writeDataToSheet(TEMP_SHEET_NAME, allRowsToWrite, START_ROW, START_COL, writeState);
+
+      if (batchLogs.length > 0) {
+        workerLog.info(`[Worker] Write summary (${batchLogs.length} batches): ${batchLogs[batchLogs.length - 1]}`);
+      }
 
       if (writeResult.success) {
         workerLog.info("Write SUCCESS. Transitioning to FINALIZING.");

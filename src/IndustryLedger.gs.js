@@ -58,16 +58,11 @@ function _getBpFromProduct(productID, sdeProdMap) {
 // ----------------------------------------------------------------------
 
 /**
- * NITRO BOM ENGINE V3.8 (ULTRA-OPTIMIZED)
- * - Removed O(N) global SDE iteration; directly queries jobMap entries.
- * - Eliminated memory duplication (bpMaterialsMap array copies removed).
- * - Swapped .forEach and .filter for V8-optimized raw 'for' loops.
- * - Single-blast array write to Google Sheets.
+ * NITRO BOM ENGINE V4.1 (HIGHSEC MFG + CONFIG-AWARE SUB-ASSEMBLY ME)
+ * - Activity 1 manufacturing recursion only (reactions excluded for highsec).
+ * - Resolves child blueprint ME from Config_BPC_Runs / _resolveSmartConfig instead of hardcoding 10.
+ * - O(1) Set lookup for orphaned velocity consumables and V8 raw 'for' loops.
  */
-// ----------------------------------------------------------------------
-// --- NITRO BOM ENGINE V3.9 (INTEGRATED WITH LIVE DASHBOARD) ---
-// ----------------------------------------------------------------------
-
 function generateFullBOMData(ss) {
   if (!ss || typeof ss.getSheetByName !== 'function') {
     ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -76,12 +71,13 @@ function generateFullBOMData(ss) {
   const LOG = (typeof LoggerEx !== 'undefined') ? LoggerEx.withTag('BOM_Engine') : console;
   const clean = (v) => (typeof v === 'number' ? v : parseFloat(String(v).replace(/[^0-9.-]/g, '')) || 0);
 
-  // --- 1. Load SDE Maps ---
+  // --- 1. Load SDE Maps & Blueprint Config ---
   const sdeMaps = _getSdeMaps(ss);
   if (!sdeMaps || !sdeMaps.sdeMatMap) {
     LOG.error("BOM Engine Failed: SDE Maps not loaded.");
     return;
   }
+  const configMap = _getMasterBlueprintConfig(ss);
 
   // --- 1.5. Load Facility Settings ---
   const structureMap = _getStructureSettingsMap(ss);
@@ -96,17 +92,17 @@ function generateFullBOMData(ss) {
   }
 
   const prodRaw = prodSheet.getDataRange().getValues();
-  if (prodRaw.length <= 5) return;
+  if (prodRaw.length <= 3) return;
 
   let headerRowIdx = -1;
   let pCol = {};
 
   for (let i = 0; i < Math.min(10, prodRaw.length); i++) {
     const headers = prodRaw[i].map(h => String(h || '').toLowerCase().trim().replace(/_/g, ' '));
-    if (headers.includes("type id") || headers.includes("item name") || headers.includes("blueprint type id")) {
+    if (headers.includes("type id") && (headers.includes("item name") || headers.includes("blueprint type id"))) {
       headerRowIdx = i;
       pCol = {
-        prodID: headers.findIndex(h => h.includes("type id") || h.includes("product id") || h === "id"),
+        prodID: headers.findIndex(h => h === "type id" || h.includes("product id") || h === "id"),
         bpID: headers.findIndex(h => h === "blueprint type id" || h.includes("blueprint id")),
         me: headers.findIndex(h => h.includes("material efficiency") || h === "me"),
         target: headers.findIndex(h => h.includes("build target") || h.includes("target") || h === "qty" || h.includes("run deficit"))
@@ -116,14 +112,15 @@ function generateFullBOMData(ss) {
   }
 
   if (headerRowIdx === -1 || pCol.prodID === -1) {
-    LOG.error(`BOM Engine Failed: Missing required columns in ProductionList.`);
+    LOG.error("BOM Engine Failed: Missing required columns in ProductionList.");
     return;
   }
 
   // --- 2.5. Load Copy & Invention Targets from Copy_Invention Sheet (Auto-Detected) ---
   let copyInvSheet = null;
   const allSheets = ss.getSheets();
-  for (let s of allSheets) {
+  for (let i = 0; i < allSheets.length; i++) {
+    const s = allSheets[i];
     const sName = s.getName().toLowerCase();
     if (sName.includes("copy") || sName.includes("invention") || sName.includes("science")) {
       copyInvSheet = s;
@@ -137,15 +134,17 @@ function generateFullBOMData(ss) {
   if (copyInvSheet) {
     const ciRaw = copyInvSheet.getDataRange().getValues();
     let ciHeaderRowIdx = -1;
-    let ciCol = { bpID: -1, invCount: -1, copyCount: -1 };
+    let ciCol = { bpID: -1, invSlots: -1, invActive: -1, copySlots: -1, copyActive: -1 };
 
     for (let i = 0; i < Math.min(10, ciRaw.length); i++) {
       const headers = ciRaw[i].map(h => String(h || '').toLowerCase().trim());
       if (headers.includes("blueprint type id") || headers.includes("active invention jobs")) {
         ciHeaderRowIdx = i;
         ciCol.bpID = headers.findIndex(h => h.includes("blueprint type id"));
-        ciCol.invCount = headers.findIndex(h => h.includes("active invention jobs") || h.includes("expected yield") || h.includes("invention slots"));
-        ciCol.copyCount = headers.findIndex(h => h.includes("copy slots needed") || h.includes("copy slots") || h.includes("active copy jobs"));
+        ciCol.invSlots = headers.findIndex(h => h.includes("invention slots needed") || h.includes("invention slots"));
+        ciCol.invActive = headers.findIndex(h => h.includes("active invention jobs") || h.includes("expected yield"));
+        ciCol.copySlots = headers.findIndex(h => h.includes("copy slots needed") || h.includes("copy slots"));
+        ciCol.copyActive = headers.findIndex(h => h.includes("active copy jobs"));
         break;
       }
     }
@@ -154,47 +153,78 @@ function generateFullBOMData(ss) {
       for (let i = ciHeaderRowIdx + 1; i < ciRaw.length; i++) {
         const row = ciRaw[i];
         const bID = clean(row[ciCol.bpID]);
-        const invTarget = ciCol.invCount !== -1 ? clean(row[ciCol.invCount]) : 0;
-        const copyTarget = ciCol.copyCount !== -1 ? clean(row[ciCol.copyCount]) : 0;
+        if (bID <= 0) continue;
 
-        if (bID > 0) {
-          if (invTarget > 0) invJobsMap.set(bID, (invJobsMap.get(bID) || 0) + invTarget);
-          if (copyTarget > 0) copyJobsMap.set(bID, (copyJobsMap.get(bID) || 0) + copyTarget);
-        }
+        const invNeeded = ciCol.invSlots !== -1 ? clean(row[ciCol.invSlots]) : 0;
+        const invAct = ciCol.invActive !== -1 ? clean(row[ciCol.invActive]) : 0;
+        const invTarget = Math.max(invNeeded, invAct);
+
+        const copyNeeded = ciCol.copySlots !== -1 ? clean(row[ciCol.copySlots]) : 0;
+        const copyAct = ciCol.copyActive !== -1 ? clean(row[ciCol.copyActive]) : 0;
+        const copyTarget = Math.max(copyNeeded, copyAct);
+
+        if (invTarget > 0) invJobsMap.set(bID, (invJobsMap.get(bID) || 0) + invTarget);
+        if (copyTarget > 0) copyJobsMap.set(bID, (copyJobsMap.get(bID) || 0) + copyTarget);
       }
     }
   }
 
-  // Build SDE Product Cache
+  // Build SDE Product Cache (Activity 1 Manufacturing only; composite moon mats stay leaf nodes)
   const productMetaMap = new Map();
   for (const [key, prodObj] of sdeMaps.sdeProdMap.entries()) {
     if (key.startsWith("1:")) {
-      productMetaMap.set(Number(prodObj.productTypeID), {
-        bpID: Number(key.split(':')[1]),
-        qty: Number(prodObj.quantity) || 1
-      });
+      const pid = Number(prodObj.productTypeID);
+      const bpID = Number(key.split(':')[1]);
+      if (pid > 0 && bpID > 0 && !productMetaMap.has(pid)) {
+        productMetaMap.set(pid, {
+          bpID: bpID,
+          qty: Number(prodObj.quantity) || 1
+        });
+      }
     }
   }
 
+  const resolveBpMe = (bpID, explicitMe) => {
+    if (explicitMe !== null && explicitMe !== undefined && explicitMe !== '') {
+      return Number(explicitMe);
+    }
+    if (configMap.has(bpID)) {
+      const cfg = configMap.get(bpID);
+      if (cfg.maxMe !== undefined && cfg.maxMe !== '') return Number(cfg.maxMe);
+    }
+    const smart = _resolveSmartConfig(bpID, '', configMap, sdeMaps);
+    return smart ? Number(smart.maxMe) : 10;
+  };
+
   const jobMap = new Map();
 
-  function injectJob(productID, requiredQty, currentME, depth = 0) {
-    if (depth > 5) return;
+  function injectJob(productID, requiredQty, explicitME, depth = 0) {
+    if (depth > 5 || requiredQty <= 0) return;
     const meta = productMetaMap.get(productID);
     if (!meta) return;
 
     const runs = Math.ceil(requiredQty / (meta.qty || 1));
-    if (runs > 0) {
-      const bpID = meta.bpID;
-      const existingRuns = jobMap.get(bpID)?.runs || 0;
-      jobMap.set(bpID, { me: currentME, runs: existingRuns + runs });
+    if (runs <= 0) return;
 
-      const mats = sdeMaps.sdeMatMap.get(bpID);
-      if (mats) {
-        const subReqs = _calculateRawBOM(mats, runs, currentME, activeFacility);
-        subReqs.forEach((adjQty, subMatId) => {
-          injectJob(subMatId, adjQty, 10, depth + 1);
-        });
+    const bpID = meta.bpID;
+    const resolvedME = resolveBpMe(bpID, explicitME);
+    const existing = jobMap.get(bpID);
+
+    if (existing) {
+      existing.runs += runs;
+      if (explicitME !== null && explicitME !== undefined && explicitME !== '') {
+        existing.me = resolvedME;
+      }
+    } else {
+      jobMap.set(bpID, { me: resolvedME, runs: runs });
+    }
+
+    const mats = sdeMaps.sdeMatMap.get(bpID);
+    if (mats) {
+      const subReqs = _calculateRawBOM(mats, runs, resolvedME, activeFacility, 1);
+      for (const [subMatId, adjQty] of subReqs.entries()) {
+        // Pass null so each child resolves its own configured ME from Config_BPC_Runs
+        injectJob(subMatId, adjQty, null, depth + 1);
       }
     }
   }
@@ -202,17 +232,19 @@ function generateFullBOMData(ss) {
   // --- 3. Parse Manufacturing Targets ---
   for (let i = headerRowIdx + 1; i < prodRaw.length; i++) {
     const row = prodRaw[i];
-    const pID = Number(row[pCol.prodID]);
+    const pID = clean(row[pCol.prodID]);
     const buildTarget = pCol.target !== -1 ? clean(row[pCol.target]) : 0;
-    const me = (pCol.me === -1 || row[pCol.me] === "") ? 10 : clean(row[pCol.me]);
+    const hasExplicitMe = (pCol.me !== -1 && row[pCol.me] !== "" && row[pCol.me] !== null);
+    const explicitMe = hasExplicitMe ? clean(row[pCol.me]) : null;
 
     if (pID > 0 && buildTarget > 0) {
-      injectJob(pID, buildTarget, me, 0);
+      injectJob(pID, buildTarget, explicitMe, 0);
     }
   }
 
   // --- 4. Generate Output Data ---
   const outputRows = [];
+  const trackedMatIds = new Set();
   const HEADERS = ["BP ID", "Act ID", "Mat ID", "Base Qty", "ME", "Runs / Slots", "Adj Qty", "Total Req"];
 
   // Activity 1: Manufacturing
@@ -220,28 +252,38 @@ function generateFullBOMData(ss) {
     const mats = sdeMaps.sdeMatMap.get(bpID);
     if (!mats) continue;
 
-    const requirements = _calculateRawBOM(mats, job.runs, job.me, activeFacility);
-
-    requirements.forEach((totalReqQty, matId) => {
-      const baseMatRecord = mats.find(m => m.materialTypeID === matId && m.activityID === 1);
-      const baseQty = baseMatRecord ? baseMatRecord.quantity : 0;
-      const bpMeMultiplier = Math.max(0, (100 - Number(job.me)) / 100);
-      const adjQty = baseQty * bpMeMultiplier;
-
-      outputRows.push([bpID, 1, matId, baseQty, job.me, job.runs, adjQty, totalReqQty]);
-    });
-  }
-
-  // Activity 8: Invention Materials (Datacores, Decryptors) via T1 Blueprint Reverse Lookup
-  for (const [t2BpID, slots] of invJobsMap.entries()) {
-    let t1BpID = null;
-    for (const [key, prodObj] of sdeMaps.sdeProdMap.entries()) {
-      if (key.startsWith("8:") && Number(prodObj.productTypeID) === Number(t2BpID)) {
-        t1BpID = Number(key.split(':')[1]);
-        break;
+    // Index base Activity 1 quantities by materialTypeID in one pass
+    const baseQtyMap = new Map();
+    for (let i = 0; i < mats.length; i++) {
+      if (Number(mats[i].activityID) === 1) {
+        const mId = Number(mats[i].materialTypeID);
+        baseQtyMap.set(mId, (baseQtyMap.get(mId) || 0) + (Number(mats[i].quantity) || 0));
       }
     }
 
+    const requirements = _calculateRawBOM(mats, job.runs, job.me, activeFacility, 1);
+    for (const [matId, totalReqQty] of requirements.entries()) {
+      const baseQty = baseQtyMap.get(matId) || 0;
+      const adjQty = job.runs > 0 ? (totalReqQty / job.runs) : baseQty;
+
+      outputRows.push([bpID, 1, matId, baseQty, job.me, job.runs, adjQty, totalReqQty]);
+      trackedMatIds.add(matId);
+    }
+  }
+
+  // Activity 8: Invention Materials (Datacores, Decryptors) via T1 Blueprint Reverse Lookup
+  const invLookupMap = new Map();
+  for (const [key, prodObj] of sdeMaps.sdeProdMap.entries()) {
+    if (key.startsWith("8:")) {
+      const t2Id = Number(prodObj.productTypeID);
+      if (t2Id > 0 && !invLookupMap.has(t2Id)) {
+        invLookupMap.set(t2Id, Number(key.split(':')[1]));
+      }
+    }
+  }
+
+  for (const [t2BpID, slots] of invJobsMap.entries()) {
+    const t1BpID = invLookupMap.get(Number(t2BpID)) || null;
     const lookupBpID = t1BpID || t2BpID;
     const mats = sdeMaps.sdeMatMap.get(lookupBpID);
 
@@ -254,15 +296,17 @@ function generateFullBOMData(ss) {
     for (let i = 0; i < mats.length; i++) {
       const actId = Number(mats[i].activityID);
       if (actId === 8) {
+        const matId = Number(mats[i].materialTypeID);
         const baseQty = Number(mats[i].quantity) || 0;
-        outputRows.push([t2BpID, 8, mats[i].materialTypeID, baseQty, 0, slots, baseQty, baseQty * slots]);
+        outputRows.push([t2BpID, 8, matId, baseQty, 0, slots, baseQty, baseQty * slots]);
+        trackedMatIds.add(matId);
         addedCount++;
       }
     }
     LOG.info(`BOM Engine Audit: T2 BP ID ${t2BpID} (T1 Source: ${t1BpID}, Slots: ${slots}) -> Found ${addedCount} invention material rows.`);
   }
 
-  // Activity 5: Copying Materials / Slot Throughput
+  // Activity 5: Copying / Research Materials
   for (const [bpID, slots] of copyJobsMap.entries()) {
     const mats = sdeMaps.sdeMatMap.get(bpID);
     if (!mats) continue;
@@ -270,36 +314,31 @@ function generateFullBOMData(ss) {
     let addedCount = 0;
     for (let i = 0; i < mats.length; i++) {
       const actId = Number(mats[i].activityID);
-      // Catch Activity 5 (Copying) or any copying-related activity records
       if (actId === 5 || actId === 3 || actId === 4) {
+        const matId = Number(mats[i].materialTypeID);
         const baseQty = Number(mats[i].quantity) || 0;
-        outputRows.push([bpID, actId, mats[i].materialTypeID, baseQty, 0, slots, baseQty, baseQty * slots]);
+        outputRows.push([bpID, actId, matId, baseQty, 0, slots, baseQty, baseQty * slots]);
+        trackedMatIds.add(matId);
         addedCount++;
       }
     }
 
-    // Fallback: If copying has 0 material rows in SDE but active copy slots exist, log the slot requirement
     if (addedCount === 0 && slots > 0) {
       outputRows.push([bpID, 5, 0, 0, 0, slots, 0, 0]);
     }
   }
-  // <--- COPY LOOP CLOSES HERE
 
-  // --- INJECT ORPHANED CONSUMABLES FROM VELOCITY ---
+  // --- INJECT ORPHANED CONSUMABLES FROM VELOCITY (O(1) Set lookup) ---
   try {
     const velRange = ss.getRangeByName("NR_CONSUMPTION_VELOCITY");
     if (velRange) {
       const velData = velRange.getValues();
       for (let i = 1; i < velData.length; i++) {
         const velMatId = Number(velData[i][0]);
-        if (velMatId > 0) {
-          // If this material ID hasn't been added by Mfg, Inv, or Copying loops yet
-          const alreadyTracked = outputRows.some(row => row[2] === velMatId);
-          if (!alreadyTracked) {
-            // Inject a dummy BOM row (Activity 99) to force the pipeline to track its inventory and price
-            outputRows.push([0, 99, velMatId, 0, 0, 0, 0, 0]);
-            LOG.info(`BOM Engine: Injected orphaned consumable ID ${velMatId} from Velocity cache.`);
-          }
+        if (velMatId > 0 && !trackedMatIds.has(velMatId)) {
+          outputRows.push([0, 99, velMatId, 0, 0, 0, 0, 0]);
+          trackedMatIds.add(velMatId);
+          LOG.info(`BOM Engine: Injected orphaned consumable ID ${velMatId} from Velocity cache.`);
         }
       }
     }
@@ -307,7 +346,6 @@ function generateFullBOMData(ss) {
     LOG.warn("BOM Engine: Could not inject orphaned consumables. Velocity named range missing.");
   }
 
-  // --- 5. Blast Paste to Sheet ---
   // --- 5. Blast Paste to Sheet (Optimized Write) ---
   const outSheet = ss.getSheetByName("Full_BOM_Data");
   if (!outSheet) {
@@ -324,169 +362,25 @@ function generateFullBOMData(ss) {
     outSheet.getRange(payloadRows + 1, 1, maxRows - payloadRows, Math.max(maxCols, payloadCols)).clearContent();
   }
 
+  let mfgLines = 0, invLines = 0, copyLines = 0;
+
   if (outputRows.length > 0) {
     const payload = [HEADERS].concat(outputRows);
     const targetRange = outSheet.getRange(1, 1, payload.length, HEADERS.length);
     targetRange.setValues(payload);
     outSheet.getRange(2, 8, outputRows.length, 1).setNumberFormat("#,##0");
+
+    for (let i = 0; i < outputRows.length; i++) {
+      const act = outputRows[i][1];
+      if (act === 1) mfgLines++;
+      else if (act === 8) invLines++;
+      else if (act === 5) copyLines++;
+    }
   } else {
     outSheet.getRange(1, 1, 1, HEADERS.length).setValues([HEADERS]);
   }
 
-  let mfgLines = 0, invLines = 0, copyLines = 0;
-  outputRows.forEach(row => {
-    if (row[1] === 1) mfgLines++;
-    else if (row[1] === 8) invLines++;
-    else if (row[1] === 5) copyLines++;
-  });
-
-  LOG.info(`BOM Engine V4.0 Complete: Processed ${outputRows.length} total BOM lines. Breakdown -> Mfg: ${mfgLines} lines | Invention: ${invLines} lines | Copy: ${copyLines} lines.`);
-}
-
-
-function calculateConsumptionVelocity(ss) {
-  ss = ss || SpreadsheetApp.getActiveSpreadsheet();
-  const LOG = (typeof LoggerEx !== 'undefined') ? LoggerEx.withTag('Velocity_Engine') : console;
-
-  LOG.info("Calculating time-distributed consumption velocity (Mfg, Copy, Invention)...");
-
-  const jobMap = _getJobMap(ss);
-  if (!jobMap || jobMap.size === 0) {
-    LOG.warn("Job map is empty. Skipping velocity calculation.");
-    return;
-  }
-
-  const sdeMaps = _getSdeMaps(ss);
-  const sdeMatMap = sdeMaps.sdeMatMap;
-  const sdeProdMap = sdeMaps.sdeProdMap;
-
-  const configMap = _getMasterBlueprintConfig(ss);
-  const encryptorMatrices = _loadEncryptorMatrixMaps(ss);
-  const structureMap = _getStructureSettingsMap(ss);
-
-  const activeLocation = _getNamedOr_(ss, 'setting_production_structure', 'Amarr VIII (NPC)');
-  const defaultFacility = structureMap.get(activeLocation) || { baseMeMultiplier: 1.0, rigBonus: 1.0, secScale: 1.0 };
-
-  const now = Date.now();
-  const MS_PER_DAY = 86400000;
-
-  // Added 3d storage map
-  const totals3d = new Map();
-  const totals5d = new Map();
-  const totals7d = new Map();
-  const totals30d = new Map();
-  const totalsLifetime = new Map();
-
-  let oldestJobTime = now;
-  let processedCount = 0;
-
-  for (const job of jobMap.values()) {
-    if (String(job.status || '').toLowerCase() !== 'delivered') continue;
-
-    const activityId = Number(job.activity_id) || 1;
-    if (activityId !== 1 && activityId !== 8 && activityId !== 5) continue;
-
-    const rawEndDate = job.end_date || job.completed_date;
-    if (!rawEndDate) continue;
-
-    const endDate = new Date(rawEndDate).getTime();
-    if (isNaN(endDate) || endDate > now) continue; // Reject corrupt/future data
-
-    const runs = Number(job.runs) || 1;
-    const startDate = job.start_date ? new Date(job.start_date).getTime() : (endDate - (runs * 7200000));
-    const durationMs = Math.max(1000, endDate - startDate);
-
-    if (startDate < oldestJobTime) oldestJobTime = startDate;
-
-    const overlapMs = (days) => {
-      const windowStart = now - (days * MS_PER_DAY);
-      const oStart = Math.max(windowStart, startDate);
-      const oEnd = Math.min(now, endDate);
-      return Math.max(0, oEnd - oStart);
-    };
-
-    // Calculate time-overlap percentage for the new 3-day window
-    const pct3d = overlapMs(3) / durationMs;
-    const pct5d = overlapMs(5) / durationMs;
-    const pct7d = overlapMs(7) / durationMs;
-    const pct30d = overlapMs(30) / durationMs;
-    const pctLifetime = 1.0;
-
-    const bpId = Number(job.blueprint_type_id);
-    const me = (job.me !== undefined && job.me !== '') ? Number(job.me) : 10;
-    const sdeMats = sdeMatMap.get(bpId);
-
-    let jobRequirements = new Map();
-
-    if (activityId === 1 && sdeMats) {
-      jobRequirements = _calculateRawBOM(sdeMats, runs, me, defaultFacility);
-    } else if (activityId === 8) {
-      if (sdeMats) jobRequirements = _calculateRawBOM(sdeMats, runs, 0, defaultFacility, 8);
-
-      const decryptor = _resolveDecryptor(job, sdeProdMap, encryptorMatrices.byRunDeltaMap, encryptorMatrices.byTypeMap, configMap);
-      if (decryptor && decryptor.typeID > 0) {
-        jobRequirements.set(decryptor.typeID, (jobRequirements.get(decryptor.typeID) || 0) + runs);
-      }
-    } else if ((activityId === 5 || activityId === 3 || activityId === 4) && sdeMats) {
-      jobRequirements = _calculateRawBOM(sdeMats, runs, 0, defaultFacility, activityId);
-    }
-
-    // Apply the fraction to the 3-day bucket alongside the rest
-    jobRequirements.forEach((qty, matId) => {
-      if (pct3d > 0) totals3d.set(matId, (totals3d.get(matId) || 0) + (qty * pct3d));
-      if (pct5d > 0) totals5d.set(matId, (totals5d.get(matId) || 0) + (qty * pct5d));
-      if (pct7d > 0) totals7d.set(matId, (totals7d.get(matId) || 0) + (qty * pct7d));
-      if (pct30d > 0) totals30d.set(matId, (totals30d.get(matId) || 0) + (qty * pct30d));
-      totalsLifetime.set(matId, (totalsLifetime.get(matId) || 0) + (qty * pctLifetime));
-    });
-
-    processedCount++;
-  }
-
-  const lifetimeDays = Math.max(1, (now - oldestJobTime) / MS_PER_DAY);
-
-  const allMaterialIds = new Set([...totals3d.keys(), ...totals5d.keys(), ...totals7d.keys(), ...totals30d.keys(), ...totalsLifetime.keys()]);
-  const outputRows = [];
-  const HEADERS = ["Material Type ID", "Effective Daily Burn", "Velocity Tier", "Burn 3D (Daily)", "Burn 5D (Daily)", "Burn 7D (Daily)", "Burn 30D (Daily)", "Burn Lifetime (Daily)", "Updated"];
-
-  allMaterialIds.forEach(matId => {
-    const daily3d = Number(((totals3d.get(matId) || 0) / 3).toFixed(2));
-    const daily5d = Number(((totals5d.get(matId) || 0) / 5).toFixed(2));
-    const daily7d = Number(((totals7d.get(matId) || 0) / 7).toFixed(2));
-    const daily30d = Number(((totals30d.get(matId) || 0) / 30).toFixed(2));
-    const dailyLifetime = Number(((totalsLifetime.get(matId) || 0) / lifetimeDays).toFixed(2));
-
-    // The new 5-Tier Waterfall Engine
-    let effectiveDaily = 0;
-    let tierUsed = "None";
-
-    if (daily3d > 0) { effectiveDaily = daily3d; tierUsed = "3D"; }
-    else if (daily5d > 0) { effectiveDaily = daily5d; tierUsed = "5D"; }
-    else if (daily7d > 0) { effectiveDaily = daily7d; tierUsed = "7D"; }
-    else if (daily30d > 0) { effectiveDaily = daily30d; tierUsed = "30D"; }
-    else if (dailyLifetime > 0) { effectiveDaily = dailyLifetime; tierUsed = "Lifetime"; }
-
-    outputRows.push([matId, effectiveDaily, tierUsed, daily3d, daily5d, daily7d, daily30d, dailyLifetime, new Date()]);
-  });
-
-  const SHEET_NAME = "Consumption_Velocity";
-  let outSheet = ss.getSheetByName(SHEET_NAME) || ss.insertSheet(SHEET_NAME);
-  outSheet.clear({ contentsOnly: true, validations: false, formatOnly: false });
-
-  const finalPayload = [HEADERS, ...outputRows];
-  outSheet.getRange(1, 1, Math.max(1, finalPayload.length), HEADERS.length).setValues(finalPayload.length > 1 ? finalPayload : [HEADERS]);
-
-  const maxRows = outSheet.getMaxRows();
-  const lastRow = outSheet.getLastRow();
-  if (maxRows > lastRow) outSheet.deleteRows(lastRow + 1, maxRows - lastRow);
-
-  const finalRange = outSheet.getRange(1, 1, Math.max(1, finalPayload.length), HEADERS.length);
-  const namedRanges = ss.getNamedRanges();
-  const existingRange = namedRanges.find(r => r.getName() === "NR_CONSUMPTION_VELOCITY");
-  if (existingRange) existingRange.setRange(finalRange);
-  else ss.setNamedRange("NR_CONSUMPTION_VELOCITY", finalRange);
-
-  LOG.info(`Consumption Velocity Table updated. 5-Tier Waterfall active (3D -> 5D -> 7D -> 30D -> Lifetime).`);
+  LOG.info(`BOM Engine V4.1 Complete: Processed ${outputRows.length} total BOM lines. Breakdown -> Mfg: ${mfgLines} lines | Invention: ${invLines} lines | Copy: ${copyLines} lines.`);
 }
 
 function _getActiveBuyOrdersMapFromCache(ss) {
@@ -524,275 +418,423 @@ function _getActiveBuyOrdersMapFromCache(ss) {
   return buyOrdersMap;
 }
 
-function generateConsolidatedRequirements(ss) {
-  const TARGET_SHEET_NAME = 'Consolidated_Requirements';
-  const SOURCE_SHEET_NAME = 'Manufaturing Inputs Effective Cost';
+function _buildMfgProductLookup(sdeProdMap) {
+  const lookup = new Map();
+  if (!sdeProdMap) return lookup;
 
-  if (!ss || typeof ss.getSheetByName !== 'function') {
-    ss = SpreadsheetApp.getActiveSpreadsheet();
+  for (const [key, prodObj] of sdeProdMap.entries()) {
+    if (key.startsWith("1:")) {
+      const pid = Number(prodObj.productTypeID);
+      const bpId = Number(key.split(":")[1]);
+      if (pid > 0 && bpId > 0 && !lookup.has(pid)) {
+        lookup.set(pid, {
+          bpId: bpId,
+          unitsPerRun: Number(prodObj.quantity) || 1
+        });
+      }
+    }
   }
+  return lookup;
+}
 
-  const sheet = ss.getSheetByName(TARGET_SHEET_NAME);
-  const sourceSheet = ss.getSheetByName(SOURCE_SHEET_NAME);
+function _explodeMfgRecursive(targetMap, productId, unitsNeeded, prodLookup, sdeMatMap, configMap, facility, depth = 0) {
+  if (depth > 5 || unitsNeeded <= 0) return;
 
-  if (!sheet || !sourceSheet) {
-    console.error(`[DIAGNOSTIC] Missing target (${TARGET_SHEET_NAME}) or source (${SOURCE_SHEET_NAME}) sheet.`);
+  const info = prodLookup.get(productId);
+  if (!info) return; // Leaf node (raw minerals, composite moon mats, PI, salvage)
+
+  const sdeMats = sdeMatMap.get(info.bpId);
+  if (!sdeMats) return;
+
+  const cfg = configMap.get(info.bpId) || {};
+  const me = (cfg.maxMe !== undefined && cfg.maxMe !== '')
+    ? Number(cfg.maxMe)
+    : ((cfg.me !== undefined && cfg.me !== '') ? Number(cfg.me) : 10);
+
+  const runsNeeded = unitsNeeded / info.unitsPerRun;
+  // Compute 100-run batch BOM and scale linearly to avoid per-run rounding distortion
+  const batchBom = _calculateRawBOM(sdeMats, 100, me, facility, 1);
+
+  batchBom.forEach((qtyPer100, matId) => {
+    const matUnits = (qtyPer100 / 100.0) * runsNeeded;
+    if (matUnits > 0) {
+      targetMap.set(matId, (targetMap.get(matId) || 0) + matUnits);
+      _explodeMfgRecursive(targetMap, matId, matUnits, prodLookup, sdeMatMap, configMap, facility, depth + 1);
+    }
+  });
+}
+
+
+
+function calculateConsumptionVelocity(ss, options) {
+  ss = ss || SpreadsheetApp.getActiveSpreadsheet();
+  options = options || {};
+  const LOG = (typeof LoggerEx !== 'undefined') ? LoggerEx.withTag('Velocity_Engine') : console;
+
+  const namedSurgeCap = Number(_getNamedOr_(ss, 'setting_max_surge_mult', 2.0));
+  const useDeltaThrottle = options.useDeltaThrottle !== undefined ? Boolean(options.useDeltaThrottle) : true;
+  const maxSurgeMult = Number(options.maxSurgeMult) > 0
+    ? Number(options.maxSurgeMult)
+    : (namedSurgeCap > 0 ? namedSurgeCap : 2.0);
+  const includeActiveJobs = options.includeActiveJobs !== undefined ? Boolean(options.includeActiveJobs) : true;
+  const useMarketDemandFloor = options.useMarketDemandFloor !== undefined ? Boolean(options.useMarketDemandFloor) : true;
+
+  LOG.info("Calculating time-distributed consumption velocity + Blended_Sales (5D/30D/90D/Lifetime) floor (maxSurgeMult: " + maxSurgeMult + ")...");
+
+  const jobMap = _getJobMap(ss);
+  if (!jobMap || jobMap.size === 0) {
+    LOG.warn("Job map is empty. Skipping velocity calculation.");
     return;
   }
 
-  console.log(`[DIAGNOSTIC] Starting generateConsolidatedRequirements...`);
+  const sdeMaps = _getSdeMaps(ss);
+  const sdeMatMap = sdeMaps.sdeMatMap;
+  const sdeProdMap = sdeMaps.sdeProdMap;
 
-  const clean = (v) => (typeof v === 'number') ? v : parseFloat(String(v || 0).replace(/[^0-9.-]/g, '')) || 0;
+  const configMap = _getMasterBlueprintConfig(ss);
+  const encryptorMatrices = _loadEncryptorMatrixMaps(ss);
+  const structureMap = _getStructureSettingsMap(ss);
 
-  // --- 1. READ CONTROL PANEL SETTINGS ---
-  const TARGET_BUFFER_DAYS = Number(sheet.getRange("B2").getValue()) || 30;
-  const CRITICAL_DAYS = Number(sheet.getRange("B3").getValue()) || 7;
-  const WARNING_DAYS = Number(sheet.getRange("B4").getValue()) || 15;
+  const activeLocation = _getNamedOr_(ss, 'setting_production_structure', 'Amarr VIII (NPC)');
+  const defaultFacility = structureMap.get(activeLocation) || { baseMeMultiplier: 1.0, rigBonus: 1.0, secScale: 1.0 };
 
-  // --- 1.5 BUILD ITEMS PER RUN (YIELD) MAP & COST MAP ---
-  const sdeMaps = typeof _getSdeMaps === 'function' ? _getSdeMaps(ss) : null;
-  const yieldMap = new Map();
-  if (sdeMaps && sdeMaps.sdeProdMap) {
-    for (const [key, prodObj] of sdeMaps.sdeProdMap.entries()) {
-      if (key.startsWith("1:") || key.startsWith("11:")) {
-        yieldMap.set(Number(prodObj.productTypeID), Number(prodObj.quantity) || 1);
+  const now = Date.now();
+  const MS_PER_DAY = 86400000;
+
+  const totals3d = new Map();
+  const totals5d = new Map();
+  const totals7d = new Map();
+  const totals30d = new Map();
+  const totals90d = new Map();
+  const totalsLifetime = new Map();
+  const activeRunRate = new Map();
+
+  // --- 1. PROCESS HISTORICAL & ACTIVE INDUSTRY JOBS ---
+  let oldestJobTime = now;
+  let processedCount = 0;
+
+  for (const job of jobMap.values()) {
+    const status = String(job.status || '').toLowerCase();
+    const isDelivered = (status === 'delivered');
+    const isActive = includeActiveJobs && (status === 'active');
+
+    if (!isDelivered && !isActive) continue;
+
+    const activityId = Number(job.activity_id) || 1;
+    if (activityId !== 1 && activityId !== 8 && activityId !== 5) continue;
+
+    const rawEndDate = job.end_date || job.completed_date;
+    if (!rawEndDate) continue;
+
+    const endDate = new Date(rawEndDate).getTime();
+    if (isNaN(endDate)) continue;
+    if (isDelivered && endDate > now) continue;
+
+    const runs = Number(job.runs) || 1;
+    const startDate = job.start_date ? new Date(job.start_date).getTime() : (endDate - (runs * 7200000));
+    if (isNaN(startDate)) continue;
+    const durationMs = Math.max(1000, endDate - startDate);
+
+    if (startDate < oldestJobTime) oldestJobTime = startDate;
+
+    const bpId = Number(job.blueprint_type_id);
+    const cfg = configMap.get(bpId) || {};
+    const me = (job.me !== undefined && job.me !== '')
+      ? Number(job.me)
+      : ((cfg.maxMe !== undefined && cfg.maxMe !== '') ? Number(cfg.maxMe) : 10);
+    const sdeMats = sdeMatMap.get(bpId);
+
+    let jobRequirements = new Map();
+
+    if (activityId === 1 && sdeMats) {
+      jobRequirements = _calculateRawBOM(sdeMats, runs, me, defaultFacility, 1);
+    } else if (activityId === 8) {
+      if (sdeMats) jobRequirements = _calculateRawBOM(sdeMats, runs, 0, defaultFacility, 8);
+
+      const decryptor = _resolveDecryptor(job, sdeProdMap, encryptorMatrices.byRunDeltaMap, encryptorMatrices.byTypeMap, configMap);
+      if (decryptor && decryptor.typeID > 0) {
+        jobRequirements.set(decryptor.typeID, (jobRequirements.get(decryptor.typeID) || 0) + runs);
       }
+    } else if ((activityId === 5 || activityId === 3 || activityId === 4) && sdeMats) {
+      jobRequirements = _calculateRawBOM(sdeMats, runs, 0, defaultFacility, activityId);
     }
+
+    if (isActive) {
+      const durationDays = Math.max(0.25, durationMs / MS_PER_DAY);
+      jobRequirements.forEach((qty, matId) => {
+        activeRunRate.set(matId, (activeRunRate.get(matId) || 0) + (qty / durationDays));
+      });
+      continue;
+    }
+
+    const overlapMs = (days) => {
+      const windowStart = now - (days * MS_PER_DAY);
+      const oStart = Math.max(windowStart, startDate);
+      const oEnd = Math.min(now, endDate);
+      return Math.max(0, oEnd - oStart);
+    };
+
+    const pct3d = overlapMs(3) / durationMs;
+    const pct5d = overlapMs(5) / durationMs;
+    const pct7d = overlapMs(7) / durationMs;
+    const pct30d = overlapMs(30) / durationMs;
+    const pct90d = overlapMs(90) / durationMs;
+    const pctLifetime = 1.0;
+
+    jobRequirements.forEach((qty, matId) => {
+      if (pct3d > 0) totals3d.set(matId, (totals3d.get(matId) || 0) + (qty * pct3d));
+      if (pct5d > 0) totals5d.set(matId, (totals5d.get(matId) || 0) + (qty * pct5d));
+      if (pct7d > 0) totals7d.set(matId, (totals7d.get(matId) || 0) + (qty * pct7d));
+      if (pct30d > 0) totals30d.set(matId, (totals30d.get(matId) || 0) + (qty * pct30d));
+      if (pct90d > 0) totals90d.set(matId, (totals90d.get(matId) || 0) + (qty * pct90d));
+      totalsLifetime.set(matId, (totalsLifetime.get(matId) || 0) + (qty * pctLifetime));
+    });
+
+    processedCount++;
   }
 
-  const costMap = _getBlendedCostMap(ss, null, true);
-  const nameMap = _getSdeNameMap(ss);
-  if (!costMap || !nameMap) throw Error("Error: CostMap or nameMap is Missing");
+  const lifetimeDays = Math.max(1, (now - oldestJobTime) / MS_PER_DAY);
 
-  // --- 2. LOAD CONSUMPTION VELOCITY MAP (WATERFALL: 5D -> 7D -> 30D -> LIFETIME) ---
-  const velocityMap = new Map();
-  try {
-    const velRange = ss.getRangeByName("NR_CONSUMPTION_VELOCITY");
-    if (velRange) {
-      const velData = velRange.getValues();
-      for (let i = 1; i < velData.length; i++) {
-        const vMatId = Number(velData[i][0]);
-        const effectiveBurn = Number(velData[i][1]) || 0;
-        if (vMatId > 0) {
-          velocityMap.set(vMatId, effectiveBurn);
-        }
-      }
-    }
-  } catch (e) {
-    console.error(`[DIAGNOSTIC] Error loading velocity map: ${e.message}`);
-  }
+  // --- 2. EXPLODE BLENDED_SALES (5D, 30D, 90D, LIFETIME) ---
+  const marketDemand5d = new Map();
+  const marketDemand30d = new Map();
+  const marketDemand90d = new Map();
+  const marketDemandLifetime = new Map();
 
-  // --- 2.5 LOAD ACTIVE BUY ORDERS FROM STATIC CACHE ---
-  const buyOrdersMap = typeof _getActiveBuyOrdersMapFromCache === 'function' ? _getActiveBuyOrdersMapFromCache(ss) : new Map();
+  if (useMarketDemandFloor) {
+    const blendedSalesMap = _getBlendedSalesMap(ss);
 
-  // --- 2.6 LOAD PENDING DELIVERIES (WHACK-A-MOLE STATIONS) ---
-  const deliveriesMap = new Map();
-  try {
-    const delRange = ss.getRangeByName("NR_DELIVERIES_HANGARS");
-    if (delRange) {
-      const delData = delRange.getValues();
-      for (let i = 1; i < delData.length; i++) {
-        const rawId = String(delData[i][0] || 0).replace(/,/g, '');
-        const dMatId = Number(rawId);
-        const rawStock = String(delData[i][2] || 0).replace(/,/g, '');
-        const incomingStock = Number(rawStock);
-
-        if (dMatId > 0 && incomingStock > 0) {
-          const currentStock = deliveriesMap.get(dMatId) || 0;
-          deliveriesMap.set(dMatId, currentStock + incomingStock);
-        }
-      }
-    }
-  } catch (e) {
-    console.error(`[DIAGNOSTIC] Error loading deliveries map from NR_DELIVERIES_HANGARS: ${e.message}`);
-  }
-
-  // --- 2.65 LOAD ITEMS BAKING IN INDUSTRY (NR_ESI_CORP_JOBS) ---
-  const bakingMap = new Map();
-  try {
-    const jobRange = ss.getRangeByName("NR_ESI_CORP_JOBS");
-    if (jobRange) {
-      const jobData = jobRange.getValues();
-      if (jobData && jobData.length >= 2) {
-        const jHeaders = jobData[0].map(h => String(h || '').toLowerCase().trim());
-        const actIdx = jHeaders.indexOf('activity_id');
-        const prodIdx = jHeaders.indexOf('product_type_id');
-        const statusIdx = jHeaders.indexOf('status');
-        const runsIdx = jHeaders.indexOf('runs');
-        const uprIdx = jHeaders.indexOf('units_per_run');
-        const totQtyIdx = jHeaders.indexOf('total_quantity');
-
-        if (prodIdx !== -1 && statusIdx !== -1) {
-          for (let i = 1; i < jobData.length; i++) {
-            const row = jobData[i];
-            const status = String(row[statusIdx] || '').toLowerCase().trim();
-            if (status !== 'active' && status !== 'ready') continue;
-
-            const actId = actIdx !== -1 ? clean(row[actIdx]) : 1;
-            // Activity 1 = Manufacturing, Activity 11 = Reactions
-            if (actId !== 1 && actId !== 11) continue;
-
-            const prodId = clean(row[prodIdx]);
-            if (prodId <= 0) continue;
-
-            let bakingQty = totQtyIdx !== -1 ? clean(row[totQtyIdx]) : 0;
-            if (bakingQty <= 0 && runsIdx !== -1) {
-              const runs = clean(row[runsIdx]);
-              const upr = (uprIdx !== -1 && clean(row[uprIdx]) > 0) ? clean(row[uprIdx]) : (yieldMap.get(prodId) || 1);
-              bakingQty = runs * upr;
-            }
-
-            if (bakingQty > 0) {
-              bakingMap.set(prodId, (bakingMap.get(prodId) || 0) + bakingQty);
-            }
+    if (blendedSalesMap.size > 0) {
+      const prodToBp = new Map();
+      for (const [key, prodObj] of sdeProdMap.entries()) {
+        if (key.startsWith("1:")) {
+          const pid = Number(prodObj.productTypeID);
+          const bpId = Number(key.split(":")[1]);
+          if (pid > 0 && bpId > 0 && !prodToBp.has(pid)) {
+            prodToBp.set(pid, {
+              bpId: bpId,
+              unitsPerRun: Number(prodObj.quantity) || 1
+            });
           }
         }
       }
+
+      blendedSalesMap.forEach((salesObj, prodId) => {
+        const s5 = salesObj.qty_5d || 0;
+        const s30 = salesObj.qty_30d || 0;
+        const s90 = salesObj.qty_90d || 0;
+        const sLife = salesObj.qty_lifetime || 0;
+
+        if (s5 <= 0 && s30 <= 0 && s90 <= 0 && sLife <= 0) return;
+
+        const bpInfo = prodToBp.get(prodId);
+        if (!bpInfo) return;
+
+        const sdeMats = sdeMatMap.get(bpInfo.bpId);
+        if (!sdeMats) return;
+
+        const cfg = configMap.get(bpInfo.bpId) || {};
+        const me = (cfg.maxMe !== undefined && cfg.maxMe !== '')
+          ? Number(cfg.maxMe)
+          : ((cfg.me !== undefined && cfg.me !== '') ? Number(cfg.me) : 10);
+
+        const batchBom = _calculateRawBOM(sdeMats, 100, me, defaultFacility, 1);
+        const runs5d = (s5 / 5.0) / bpInfo.unitsPerRun;
+        const runs30d = (s30 / 30.0) / bpInfo.unitsPerRun;
+        const runs90d = (s90 / 90.0) / bpInfo.unitsPerRun;
+        const runsLife = (sLife / lifetimeDays) / bpInfo.unitsPerRun;
+
+        batchBom.forEach((qtyPer100, matId) => {
+          const perRun = qtyPer100 / 100.0;
+          if (runs5d > 0) marketDemand5d.set(matId, (marketDemand5d.get(matId) || 0) + (perRun * runs5d));
+          if (runs30d > 0) marketDemand30d.set(matId, (marketDemand30d.get(matId) || 0) + (perRun * runs30d));
+          if (runs90d > 0) marketDemand90d.set(matId, (marketDemand90d.get(matId) || 0) + (perRun * runs90d));
+          if (runsLife > 0) marketDemandLifetime.set(matId, (marketDemandLifetime.get(matId) || 0) + (perRun * runsLife));
+        });
+      });
     }
-  } catch (e) {
-    console.error(`[DIAGNOSTIC] Error loading baking jobs map from NR_ESI_CORP_JOBS: ${e.message}`);
   }
 
-  // --- 2.7 LOAD PROJECTED BUILD COSTS ---
-  const projectedCostMap = new Map();
-  try {
-    const projRange = ss.getRangeByName("NR_PROJECTED_BUILD_COSTS");
-    if (projRange) {
-      const projData = projRange.getValues();
-      for (let i = 1; i < projData.length; i++) {
-        const rawId = String(projData[i][0] || 0).replace(/,/g, '');
-        const pMatId = Number(rawId);
+  const allMaterialIds = new Set([
+    ...totals3d.keys(),
+    ...totals5d.keys(),
+    ...totals7d.keys(),
+    ...totals30d.keys(),
+    ...totals90d.keys(),
+    ...totalsLifetime.keys(),
+    ...activeRunRate.keys(),
+    ...marketDemand5d.keys(),
+    ...marketDemand30d.keys(),
+    ...marketDemand90d.keys(),
+    ...marketDemandLifetime.keys()
+  ]);
 
-        const rawCost = String(projData[i][2] || 0).replace(/[^0-9.-]/g, '');
-        const projCost = Number(rawCost) || 0;
+  const outputRows = [];
+  const HEADERS = [
+    "Material Type ID",
+    "Effective Daily Burn",
+    "Velocity Tier",
+    "Burn 3D (Daily)",
+    "Burn 5D (Daily)",
+    "Burn 7D (Daily)",
+    "Burn 30D (Daily)",
+    "Burn 90D (Daily)",
+    "Burn Lifetime (Daily)",
+    "Market 5D Pull (Daily)",
+    "Market 30D Pull (Daily)",
+    "Market 90D Pull (Daily)",
+    "Market Lifetime Pull (Daily)",
+    "Updated"
+  ];
 
-        if (pMatId > 0) {
-          projectedCostMap.set(pMatId, projCost);
+  const updatedStamp = new Date();
+
+  allMaterialIds.forEach(matId => {
+    const daily3d = Number(((totals3d.get(matId) || 0) / 3).toFixed(2));
+    const daily5d = Number(((totals5d.get(matId) || 0) / 5).toFixed(2));
+    const daily7d = Number(((totals7d.get(matId) || 0) / 7).toFixed(2));
+    const daily30d = Number(((totals30d.get(matId) || 0) / 30).toFixed(2));
+    const daily90d = Number(((totals90d.get(matId) || 0) / 90).toFixed(2));
+    const dailyLifetime = Number(((totalsLifetime.get(matId) || 0) / lifetimeDays).toFixed(2));
+
+    const mkt5d = Number((marketDemand5d.get(matId) || 0).toFixed(2));
+    const mkt30d = Number((marketDemand30d.get(matId) || 0).toFixed(2));
+    const mkt90d = Number((marketDemand90d.get(matId) || 0).toFixed(2));
+    const mktLifetime = Number((marketDemandLifetime.get(matId) || 0).toFixed(2));
+
+    let baselineDaily = 0;
+    let tierUsed = "None";
+
+    if (daily30d > 0) {
+      baselineDaily = daily30d;
+      tierUsed = "30D";
+    } else if (daily90d > 0) {
+      baselineDaily = daily90d;
+      tierUsed = "90D";
+    } else if (dailyLifetime > 0) {
+      baselineDaily = dailyLifetime;
+      tierUsed = "Lifetime";
+    }
+
+    let effectiveDaily = baselineDaily;
+
+    if (useDeltaThrottle) {
+      const recentJobPeak = Math.max(daily3d, daily5d, daily7d, activeRunRate.get(matId) || 0);
+      if (baselineDaily > 0) {
+        const ratio = recentJobPeak / baselineDaily;
+        if (ratio > 1.15) {
+          const throttledMult = Math.min(maxSurgeMult, 1 + ((ratio - 1) * 0.65));
+          effectiveDaily = baselineDaily * throttledMult;
+          tierUsed = tierUsed + "+Throttle";
+        } else if (ratio < 0.85) {
+          const dampedMult = Math.max(0.45, 1 - ((1 - ratio) * 0.55));
+          effectiveDaily = baselineDaily * dampedMult;
+          tierUsed = tierUsed + "+Damp";
+        }
+      } else if (recentJobPeak > 0) {
+        effectiveDaily = recentJobPeak;
+        tierUsed = "Recent";
+      }
+    }
+
+    // Blended_Sales waterfall (30D -> 90D -> Lifetime) with 5D cliff damping + throttled 5D surge floor
+    if (useMarketDemandFloor) {
+      let mktBaseline = 0;
+      let mktTag = "";
+
+      if (mkt30d > 0) {
+        mktBaseline = mkt30d;
+        mktTag = "Mkt30D";
+      } else if (mkt90d > 0) {
+        mktBaseline = mkt90d;
+        mktTag = "Mkt90D";
+      } else if (mktLifetime > 0) {
+        mktBaseline = mktLifetime;
+        mktTag = "MktLife";
+      }
+
+      if (useDeltaThrottle && mktBaseline > 0 && mkt5d < mktBaseline * 0.85) {
+        const mktRatio = mkt5d / mktBaseline;
+        const mktDamp = Math.max(0.45, 1 - ((1 - mktRatio) * 0.55));
+        mktBaseline = mktBaseline * mktDamp;
+        mktTag = mktTag + "+Damp";
+      }
+
+      if (mktBaseline > effectiveDaily) {
+        effectiveDaily = mktBaseline;
+        tierUsed = (tierUsed === "None") ? mktTag : (tierUsed + "+" + mktTag);
+      }
+
+      if (mkt5d > 0) {
+        let candidateMkt5d = mkt5d;
+        let mkt5dTag = "Mkt5D";
+
+        if (useDeltaThrottle && mktBaseline > 0 && (mkt5d / mktBaseline) > 1.15) {
+          const mktSurgeRatio = mkt5d / mktBaseline;
+          const mktSurgeMult = Math.min(maxSurgeMult, 1 + ((mktSurgeRatio - 1) * 0.65));
+          candidateMkt5d = mktBaseline * mktSurgeMult;
+          mkt5dTag = "Mkt5D+Throttle";
+        }
+
+        if (candidateMkt5d > effectiveDaily) {
+          effectiveDaily = candidateMkt5d;
+          tierUsed = (tierUsed === "None") ? mkt5dTag : (tierUsed + "+" + mkt5dTag);
         }
       }
     }
-  } catch (e) {
-    console.error(`[DIAGNOSTIC] Error loading projected costs map from NR_PROJECTED_BUILD_COSTS: ${e.message}`);
+
+    effectiveDaily = Number(effectiveDaily.toFixed(2));
+
+    outputRows.push([
+      matId,
+      effectiveDaily,
+      tierUsed,
+      daily3d,
+      daily5d,
+      daily7d,
+      daily30d,
+      daily90d,
+      dailyLifetime,
+      mkt5d,
+      mkt30d,
+      mkt90d,
+      mktLifetime,
+      updatedStamp
+    ]);
+  });
+
+  const SHEET_NAME = "Consumption_Velocity";
+  let outSheet = ss.getSheetByName(SHEET_NAME) || ss.insertSheet(SHEET_NAME);
+  outSheet.clearContents();
+
+  const finalPayload = outputRows.length > 0 ? [HEADERS, ...outputRows] : [HEADERS];
+  outSheet.getRange(1, 1, finalPayload.length, HEADERS.length).setValues(finalPayload);
+
+  const maxRows = outSheet.getMaxRows();
+  const lastRow = outSheet.getLastRow();
+  if (maxRows > lastRow && lastRow >= 1) {
+    outSheet.deleteRows(lastRow + 1, maxRows - lastRow);
   }
 
-  const rawData = sourceSheet.getDataRange().getValues();
-  if (!rawData || rawData.length === 0) return;
-
-  let headers = [];
-  let headerRowIndex = -1;
-  let col = { id: -1, cost: -1, name: -1, req10d: -1, bufferPct: -1, deficit31d: -1, onHand: -1 };
-
-  for (let r = 0; r < Math.min(rawData.length, 12); r++) {
-    const checkRow = rawData[r].map(h => String(h || '').toLowerCase().trim());
-    const idIdx = checkRow.findIndex(h => h.includes("type id"));
-    const nameIdx = checkRow.findIndex(h => h.includes("name") || h.includes("material"));
-    const deficitIdx = checkRow.findIndex(h => h.includes("buy") || h.includes("deficit") || h.includes("need"));
-
-    if (idIdx !== -1 && nameIdx !== -1 && deficitIdx !== -1) {
-      headers = rawData[r];
-      headerRowIndex = r;
-      col.id = idIdx;
-      col.name = nameIdx;
-      col.deficit31d = deficitIdx;
-      col.req10d = checkRow.findIndex(h => h.includes("requirement"));
-      col.cost = checkRow.findIndex(h => h.includes("cost") || h.includes("price") || h.includes("wag"));
-      col.bufferPct = checkRow.findIndex(h => h.includes("buffer"));
-      col.onHand = checkRow.findIndex(h => h.includes("on hand") || h.includes("stock"));
-      break;
-    }
+  const finalRange = outSheet.getRange(1, 1, finalPayload.length, HEADERS.length);
+  const namedRanges = ss.getNamedRanges();
+  const existingRange = namedRanges.find(r => r.getName() === "NR_CONSUMPTION_VELOCITY");
+  if (existingRange) {
+    existingRange.setRange(finalRange);
+  } else {
+    ss.setNamedRange("NR_CONSUMPTION_VELOCITY", finalRange);
   }
 
-  if (headerRowIndex === -1) return;
-  const dataRows = rawData.slice(headerRowIndex + 1);
-
-  const OUT_HEADERS = [
-    "Material Name", "Buffer Status", "Daily Burn (Velocity)",
-    "Stock on Hand", "Active Buy Orders", "In Transit", "Baking in Industry",
-    "Runway (Days)", "Net Need to Buy", "Net Number of Runs",
-    "WAG (Max Buy Price)", "Projected Build Cost", "Logistics Action"
-  ];
-
-  let results = [];
-  const processedMatIds = new Set();
-
-  for (let r of dataRows) {
-    const name = String(r[col.name] || "").trim();
-    if (!name) continue;
-
-    const matId = col.id !== -1 ? Number(r[col.id]) : 0;
-    if (matId === 0) continue;
-
-    if (matId > 0) processedMatIds.add(matId);
-
-    const req10d = col.req10d !== -1 ? clean(r[col.req10d]) : 0;
-    const rawStaticDeficit = clean(r[col.deficit31d]);
-    const buffer = (col.bufferPct !== -1 && clean(r[col.bufferPct]) > 0) ? clean(r[col.bufferPct]) : TARGET_BUFFER_DAYS;
-    const wagCost = col.cost !== -1 ? clean(r[col.cost]) : 0;
-
-    const stockOnHand = col.onHand !== -1 ? clean(r[col.onHand]) : 0;
-    const rawActiveBuy = buyOrdersMap.get(matId) || 0;
-    const rawDeliveries = deliveriesMap.get(matId) || 0;
-    const rawBaking = bakingMap.get(matId) || 0;
-
-    const activeBuyOrders = rawActiveBuy > 0 ? rawActiveBuy : "";
-    const inTransitOrders = rawDeliveries > 0 ? rawDeliveries : "";
-    const bakingOrders = rawBaking > 0 ? rawBaking : "";
-
-    // BRAKE: Only apply historical factory burn if the item actually has active demand on the BOM (req10d > 0)
-    // Otherwise, use active BOM demand rate (req10d / 10) so braked products don't trigger runaway input buying!
-    const rawHistoricalBurn = velocityMap.get(matId) || 0;
-    const activeBomBurn = req10d > 0 ? (req10d / 10) : 0;
-    const dailyBurn = req10d > 0 ? Math.min(rawHistoricalBurn || activeBomBurn, activeBomBurn * 1.5) : 0;
-
-    const totalEffectiveStock = stockOnHand + rawActiveBuy + rawDeliveries + rawBaking;
-    const runwayDays = (dailyBurn > 0) ? Math.round(totalEffectiveStock / dailyBurn) : (totalEffectiveStock > 0 ? 999 : 999);
-
-    const safetyStockRequired = dailyBurn * TARGET_BUFFER_DAYS;
-    const velocityDeficit = req10d > 0 ? Math.max(0, safetyStockRequired - totalEffectiveStock) : 0;
-    const staticDeficitAdjusted = Math.max(0, rawStaticDeficit - (rawActiveBuy + rawDeliveries + rawBaking));
-    const netNeedToBuy = Math.max(staticDeficitAdjusted, Math.round(velocityDeficit));
-
-    // SYNCED LOGIC: Only populate Runs and Projected Cost if a Blueprint exists
-    let netRuns = "";
-    let projCost = "";
-    if (yieldMap.has(matId)) {
-      const baseYield = yieldMap.get(matId);
-      netRuns = netNeedToBuy > 0 ? Math.ceil(netNeedToBuy / baseYield) : 0;
-      projCost = projectedCostMap.get(matId) || 0;
-    }
-
-    const action = getLogisticsAction(runwayDays, CRITICAL_DAYS, WARNING_DAYS, TARGET_BUFFER_DAYS, dailyBurn, buffer, netNeedToBuy, stockOnHand, netRuns, rawBaking, req10d);
-
-    results.push({
-      data: [
-        name, buffer, dailyBurn, stockOnHand, activeBuyOrders,
-        inTransitOrders, bakingOrders, runwayDays === 999 ? ">999" : runwayDays,
-        netNeedToBuy, netRuns, wagCost, projCost, action
-      ],
-      sortKey: netNeedToBuy > 0 ? runwayDays : 9999 + runwayDays
-    });
-  }
-
-  results.sort((a, b) => a.sortKey - b.sortKey);
-  const output = results.map(r => r.data);
-
-  const TABLE_START_ROW = 6;
-  const lastRow = sheet.getLastRow();
-  const lastCol = Math.max(sheet.getLastColumn(), OUT_HEADERS.length);
-
-  if (lastRow >= TABLE_START_ROW) {
-    sheet.getRange(TABLE_START_ROW, 1, lastRow - TABLE_START_ROW + 1, lastCol).clearContent();
-  }
-
-  sheet.getRange(TABLE_START_ROW, 1, 1, OUT_HEADERS.length).setValues([OUT_HEADERS]).setFontWeight("bold");
-  if (output.length > 0) {
-    sheet.getRange(TABLE_START_ROW + 1, 1, output.length, OUT_HEADERS.length).setValues(output);
-  }
+  LOG.info(
+    "Consumption Velocity Table updated (" + processedCount + " jobs, " + outputRows.length +
+    " materials). Waterfall: 30D -> 90D -> Lifetime | maxSurgeMult: " + maxSurgeMult +
+    " | ActiveJobs: " + includeActiveJobs + " | BlendedSalesFloor: " + useMarketDemandFloor
+  );
 }
 
 function getLogisticsAction(runwayDays, criticalDays, warningDays, targetBufferDays, dailyBurn, buffer, netNeedToBuy, stockOnHand, netRuns, rawBaking = 0, req10d = 0) {
   // --- 0. DORMANT BRAKE: No active BOM demand ---
-  if (req10d <= 0 && netNeedToBuy <= 0) {
+  if (dailyBurn <= 0 && req10d <= 0 && netNeedToBuy <= 0) {
     if (rawBaking > 0) return `IDLE: NO BOM DEMAND (${rawBaking} BAKING)`;
     return "IDLE: NO ACTIVE BOM DEMAND";
   }
@@ -928,7 +970,7 @@ function runIndustryLedgerPhase(ss, startTime) {
     // PHASE 0
     if (phase === 0 && !isTimeUp()) {
       log.info('Phase 0: Synchronizing ESI Corp Jobs...');
-      const result = _getCorporateJobsRaw(ss, false, sdeMaps);
+      const result = _getCorporateJobsRaw(ss, true, sdeMaps);
       if (result && result.length > 0) log.info(`Phase 0: Fetched ${result.length} new jobs.`);
       else log.info('Phase 0: Using cached ESI data.');
 
@@ -939,7 +981,7 @@ function runIndustryLedgerPhase(ss, startTime) {
 
     let jobMap;
     if (phase >= 1) {
-      jobMap = _getJobMap(ss);
+      jobMap = _getJobMap(ss, true);
     }
 
     // PHASE 1
@@ -1017,63 +1059,6 @@ function resetIndustryLedgerProperties() {
   props.deleteProperty('SYSTEM_INDEXES_EXPIRES');
 
   console.log("Industry Ledger Properties AND ESI Cache Reset.");
-}
-
-function clearMetadataStatusBulk() {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const sheet = ss.getSheetByName('Material_Ledger');
-  if (!sheet) {
-    console.log("Material_Ledger sheet not found.");
-    return;
-  }
-
-  const lastRow = sheet.getLastRow();
-  if (lastRow <= 1) return;
-
-  const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0].map(h => String(h).toLowerCase().trim());
-  const metaIdx = headers.indexOf('metadata');
-
-  if (metaIdx === -1) {
-    console.log("Metadata column not found.");
-    return;
-  }
-
-  // Read ONLY the metadata column instead of the entire sheet matrix (super fast, no timeout)
-  const metaRange = sheet.getRange(2, metaIdx + 1, lastRow - 1, 1);
-  const metaValues = metaRange.getValues();
-
-  let updatedCount = 0;
-
-  for (let i = 0; i < metaValues.length; i++) {
-    let metaStr = String(metaValues[i][0] || '').trim();
-    if (!metaStr || !metaStr.includes('last_status')) continue;
-
-    if (metaStr.startsWith('{') && metaStr.endsWith('}')) {
-      let cleaned = metaStr
-        .replace(/"last_status"\s*:\s*"[^"]*",?/, '')
-        .replace(/"last_status"\s*:\s*[^,}]+,?/, '')
-        .replace(/,\s*}/, '}');
-
-      if (cleaned !== metaStr) {
-        metaValues[i][0] = cleaned;
-        updatedCount++;
-      }
-    } else {
-      let cleaned = metaStr
-        .replace(/,\s*last_status=[^,}]+/, '')
-        .replace(/last_status=[^,}]+,\s*/, '')
-        .replace(/last_status=[^}]+/, '');
-
-      if (cleaned !== metaStr) {
-        metaValues[i][0] = cleaned;
-        updatedCount++;
-      }
-    }
-  }
-
-  // Write back ONLY the metadata column in one clean flash
-  metaRange.setValues(metaValues);
-  console.log(`[FAST PATCH COMPLETE] Stripped 'last_status' from ${updatedCount} rows without timing out.`);
 }
 
 
@@ -1167,6 +1152,239 @@ function repairBpcWacCache() {
 // ----------------------------------------------------------------------
 
 
+function generateConsolidatedRequirements(ss) {
+  const TARGET_SHEET_NAME = 'Consolidated_Requirements';
+  const SOURCE_SHEET_NAME = 'Manufaturing Inputs Effective Cost';
+
+  if (!ss || typeof ss.getSheetByName !== 'function') {
+    ss = SpreadsheetApp.getActiveSpreadsheet();
+  }
+
+  const LOG = (typeof LoggerEx !== 'undefined') ? LoggerEx.withTag('Consolidated_Req') : console;
+  const sheet = ss.getSheetByName(TARGET_SHEET_NAME);
+  const sourceSheet = ss.getSheetByName(SOURCE_SHEET_NAME);
+
+  if (!sheet || !sourceSheet) {
+    LOG.error(`Missing target (${TARGET_SHEET_NAME}) or source (${SOURCE_SHEET_NAME}) sheet.`);
+    return;
+  }
+
+  const clean = (v) => (typeof v === 'number') ? v : parseFloat(String(v || 0).replace(/[^0-9.-]/g, '')) || 0;
+
+  const TARGET_BUFFER_DAYS = Math.max(1, Number(sheet.getRange("B2").getValue()) || 10);
+  const CRITICAL_DAYS = Math.max(0, Number(sheet.getRange("B3").getValue()) || 5);
+  const WARNING_DAYS = Math.max(CRITICAL_DAYS, Number(sheet.getRange("B4").getValue()) || 7);
+
+  const sdeMaps = typeof _getSdeMaps === 'function' ? _getSdeMaps(ss) : null;
+  const yieldMap = new Map();
+  if (sdeMaps && sdeMaps.sdeProdMap) {
+    for (const [key, prodObj] of sdeMaps.sdeProdMap.entries()) {
+      if (key.startsWith("1:") || key.startsWith("11:")) {
+        yieldMap.set(Number(prodObj.productTypeID), Number(prodObj.quantity) || 1);
+      }
+    }
+  }
+
+  const costMap = _getBlendedCostMap(ss, null, true);
+  const nameMap = _getSdeNameMap(ss);
+  if (!costMap || !nameMap) throw new Error("Error: CostMap or nameMap is Missing");
+
+  const velocityMap = new Map();
+  const velRange = ss.getRangeByName("NR_CONSUMPTION_VELOCITY");
+  if (velRange) {
+    const velData = velRange.getValues();
+    for (let i = 1; i < velData.length; i++) {
+      const vMatId = Number(velData[i][0]);
+      const effectiveBurn = Number(velData[i][1]) || 0;
+      if (vMatId > 0) {
+        velocityMap.set(vMatId, effectiveBurn);
+      }
+    }
+  }
+
+  const buyOrdersMap = typeof _getActiveBuyOrdersMapFromCache === 'function'
+    ? _getActiveBuyOrdersMapFromCache(ss)
+    : new Map();
+
+  const deliveriesMap = new Map();
+  const delRange = ss.getRangeByName("NR_DELIVERIES_HANGARS");
+  if (delRange) {
+    const delData = delRange.getValues();
+    for (let i = 1; i < delData.length; i++) {
+      const dMatId = Number(String(delData[i][0] || 0).replace(/,/g, ''));
+      const incomingStock = Number(String(delData[i][2] || 0).replace(/,/g, ''));
+      if (dMatId > 0 && incomingStock > 0) {
+        deliveriesMap.set(dMatId, (deliveriesMap.get(dMatId) || 0) + incomingStock);
+      }
+    }
+  }
+
+  const bakingMap = new Map();
+  const jobRange = ss.getRangeByName("NR_ESI_CORP_JOBS");
+  if (jobRange) {
+    const jobData = jobRange.getValues();
+    if (jobData && jobData.length >= 2) {
+      const jHeaders = jobData[0].map(h => String(h || '').toLowerCase().trim());
+      const actIdx = jHeaders.indexOf('activity_id');
+      const prodIdx = jHeaders.indexOf('product_type_id');
+      const statusIdx = jHeaders.indexOf('status');
+      const runsIdx = jHeaders.indexOf('runs');
+      const uprIdx = jHeaders.indexOf('units_per_run');
+      const totQtyIdx = jHeaders.indexOf('total_quantity');
+
+      if (prodIdx !== -1 && statusIdx !== -1) {
+        for (let i = 1; i < jobData.length; i++) {
+          const row = jobData[i];
+          const status = String(row[statusIdx] || '').toLowerCase().trim();
+          if (status !== 'active' && status !== 'ready') continue;
+
+          const actId = actIdx !== -1 ? clean(row[actIdx]) : 1;
+          if (actId !== 1 && actId !== 11) continue;
+
+          const prodId = clean(row[prodIdx]);
+          if (prodId <= 0) continue;
+
+          let bakingQty = totQtyIdx !== -1 ? clean(row[totQtyIdx]) : 0;
+          if (bakingQty <= 0 && runsIdx !== -1) {
+            const runs = clean(row[runsIdx]);
+            const upr = (uprIdx !== -1 && clean(row[uprIdx]) > 0) ? clean(row[uprIdx]) : (yieldMap.get(prodId) || 1);
+            bakingQty = runs * upr;
+          }
+
+          if (bakingQty > 0) {
+            bakingMap.set(prodId, (bakingMap.get(prodId) || 0) + bakingQty);
+          }
+        }
+      }
+    }
+  }
+
+  const projectedCostMap = new Map();
+  const projRange = ss.getRangeByName("NR_PROJECTED_BUILD_COSTS");
+  if (projRange) {
+    const projData = projRange.getValues();
+    for (let i = 1; i < projData.length; i++) {
+      const pMatId = Number(String(projData[i][0] || 0).replace(/,/g, ''));
+      const projCost = Number(String(projData[i][2] || 0).replace(/[^0-9.-]/g, '')) || 0;
+      if (pMatId > 0) {
+        projectedCostMap.set(pMatId, projCost);
+      }
+    }
+  }
+
+  const rawData = sourceSheet.getDataRange().getValues();
+  if (!rawData || rawData.length === 0) return;
+
+  let headerRowIndex = -1;
+  const col = { id: -1, cost: -1, name: -1, req10d: -1, bufferPct: -1, deficit31d: -1, onHand: -1 };
+
+  for (let r = 0; r < Math.min(rawData.length, 12); r++) {
+    const checkRow = rawData[r].map(h => String(h || '').toLowerCase().trim());
+    const idIdx = checkRow.findIndex(h => h.includes("type id"));
+    const nameIdx = checkRow.findIndex(h => h.includes("name") || h.includes("material"));
+    const deficitIdx = checkRow.findIndex(h => h.includes("buy") || h.includes("deficit") || h.includes("need"));
+
+    if (idIdx !== -1 && nameIdx !== -1 && deficitIdx !== -1) {
+      headerRowIndex = r;
+      col.id = idIdx;
+      col.name = nameIdx;
+      col.deficit31d = deficitIdx;
+      col.req10d = checkRow.findIndex(h => h.includes("requirement"));
+      col.cost = checkRow.findIndex(h => h.includes("cost") || h.includes("price") || h.includes("wag"));
+      col.bufferPct = checkRow.findIndex(h => h.includes("buffer"));
+      col.onHand = checkRow.findIndex(h => h.includes("on hand") || h.includes("stock"));
+      break;
+    }
+  }
+
+  if (headerRowIndex === -1) return;
+  const dataRows = rawData.slice(headerRowIndex + 1);
+
+  const OUT_HEADERS = [
+    "Material Name", "Buffer Status", "Daily Burn (Velocity)",
+    "Stock on Hand", "Active Buy Orders", "In Transit", "Baking in Industry",
+    "Runway (Days)", "Net Need to Buy", "Net Number of Runs",
+    "WAG (Max Buy Price)", "Projected Build Cost", "Logistics Action"
+  ];
+
+  const results = [];
+
+  for (let i = 0; i < dataRows.length; i++) {
+    const r = dataRows[i];
+    const name = String(r[col.name] || "").trim();
+    if (!name) continue;
+
+    const matId = col.id !== -1 ? Number(r[col.id]) : 0;
+    if (!matId || matId <= 0) continue;
+
+    const req10d = col.req10d !== -1 ? clean(r[col.req10d]) : 0;
+    const rawStaticDeficit = clean(r[col.deficit31d]);
+    const buffer = (col.bufferPct !== -1 && clean(r[col.bufferPct]) > 0) ? clean(r[col.bufferPct]) : TARGET_BUFFER_DAYS;
+    const wagCost = col.cost !== -1 ? clean(r[col.cost]) : 0;
+
+    const stockOnHand = col.onHand !== -1 ? clean(r[col.onHand]) : 0;
+    const rawActiveBuy = buyOrdersMap.get(matId) || 0;
+    const rawDeliveries = deliveriesMap.get(matId) || 0;
+    const rawBaking = bakingMap.get(matId) || 0;
+
+    const activeBuyOrders = rawActiveBuy > 0 ? rawActiveBuy : "";
+    const inTransitOrders = rawDeliveries > 0 ? rawDeliveries : "";
+    const bakingOrders = rawBaking > 0 ? rawBaking : "";
+
+    const rawHistoricalBurn = velocityMap.get(matId) || 0;
+    const activeBomBurn = req10d > 0 ? (req10d / 10) : 0;
+    const dailyBurn = req10d > 0 ? Math.min(rawHistoricalBurn || activeBomBurn, activeBomBurn * 1.5) : 0;
+
+    const totalEffectiveStock = stockOnHand + rawActiveBuy + rawDeliveries + rawBaking;
+    const exactRunwayDays = (dailyBurn > 0) ? (totalEffectiveStock / dailyBurn) : 999;
+    const runwayDays = (dailyBurn > 0) ? Math.round(exactRunwayDays) : 999;
+
+    const safetyStockRequired = dailyBurn * TARGET_BUFFER_DAYS;
+    const velocityDeficit = req10d > 0 ? Math.max(0, safetyStockRequired - totalEffectiveStock) : 0;
+    const staticDeficitAdjusted = (dailyBurn > 0 && exactRunwayDays <= TARGET_BUFFER_DAYS)
+      ? Math.max(0, rawStaticDeficit - (rawActiveBuy + rawDeliveries + rawBaking))
+      : 0;
+    const netNeedToBuy = Math.max(staticDeficitAdjusted, Math.round(velocityDeficit));
+    
+    let netRuns = "";
+    let projCost = "";
+    if (yieldMap.has(matId)) {
+      const baseYield = yieldMap.get(matId);
+      netRuns = netNeedToBuy > 0 ? Math.ceil(netNeedToBuy / baseYield) : 0;
+      projCost = projectedCostMap.get(matId) || 0;
+    }
+
+    const action = getLogisticsAction(runwayDays, CRITICAL_DAYS, WARNING_DAYS, TARGET_BUFFER_DAYS, dailyBurn, buffer, netNeedToBuy, stockOnHand, netRuns, rawBaking, req10d);
+
+    results.push({
+      data: [
+        name, buffer, dailyBurn, stockOnHand, activeBuyOrders,
+        inTransitOrders, bakingOrders, runwayDays === 999 ? ">999" : runwayDays,
+        netNeedToBuy, netRuns, wagCost, projCost, action
+      ],
+      sortKey: netNeedToBuy > 0 ? runwayDays : 9999 + runwayDays
+    });
+  }
+
+  results.sort((a, b) => a.sortKey - b.sortKey);
+  const output = results.map(r => r.data);
+
+  const TABLE_START_ROW = 6;
+  const lastRow = sheet.getLastRow();
+  const lastCol = Math.max(sheet.getLastColumn(), OUT_HEADERS.length);
+
+  if (lastRow >= TABLE_START_ROW) {
+    sheet.getRange(TABLE_START_ROW, 1, lastRow - TABLE_START_ROW + 1, lastCol).clearContent();
+  }
+
+  sheet.getRange(TABLE_START_ROW, 1, 1, OUT_HEADERS.length).setValues([OUT_HEADERS]).setFontWeight("bold");
+  if (output.length > 0) {
+    sheet.getRange(TABLE_START_ROW + 1, 1, output.length, OUT_HEADERS.length).setValues(output);
+  }
+
+  LOG.info(`Consolidated_Requirements updated (${output.length} rows, buffer: ${TARGET_BUFFER_DAYS}d).`);
+}
+
 function generateProjectedCostTable(ss) {
   ss = (ss && typeof ss.getSheetByName === 'function') ? ss : SpreadsheetApp.getActiveSpreadsheet();
   if (!ss) return;
@@ -1176,18 +1394,14 @@ function generateProjectedCostTable(ss) {
 
   const sdeMaps = _getSdeMaps(ss);
   const { sdeMatMap, sdeProdMap } = sdeMaps;
-  LOG.info(`SDE Maps loaded. Material map size: ${sdeMatMap.size}, Product map size: ${sdeProdMap.size}`);
 
   const overviewData = getOverviewData(ss);
   if (!overviewData || overviewData.length < 2) {
     LOG.warn("Overview data is empty or missing.");
     return;
   }
-  LOG.info(`Overview data loaded. Total rows: ${overviewData.length}`);
 
   const configMap = _getMasterBlueprintConfig(ss);
-  LOG.info(`Master blueprint config loaded. Size: ${configMap.size}`);
-
   const lowerHeaders = overviewData[0].map(h => String(h).toLowerCase().trim());
   const col = {
     id: lowerHeaders.indexOf("type_id"),
@@ -1199,32 +1413,63 @@ function generateProjectedCostTable(ss) {
     return;
   }
 
-  const validTargets = [];
-  const allRequiredMatIds = new Set();
-  const invertedProductMap = new Map();
+  // 0. Build unbuildable named-meta set (Tech I metaGroupID = 1 with metaLevel 1..4)
+  const namedMetaSet = new Set();
+  const invTypesSheet = ss.getSheetByName("SDE_invTypes");
+  const invMetaSheet = ss.getSheetByName("SDE_invMetaTypes");
+  const metaGroupByType = new Map();
 
-  for (const [compositeKey, prodObj] of sdeProdMap.entries()) {
-    const parts = String(compositeKey).split(':');
-    let actID = 1;
-    let bpID = Number(parts[0]);
-
-    if (parts.length > 1) {
-      if (Number(parts[0]) <= 10 && Number(parts[1]) > 10) {
-        actID = Number(parts[0]);
-        bpID = Number(parts[1]);
-      } else {
-        bpID = Number(parts[0]);
-        actID = Number(parts[1]);
+  if (invMetaSheet && invMetaSheet.getLastRow() >= 2) {
+    const mData = invMetaSheet.getDataRange().getValues();
+    const mHdr = mData[0].map(h => String(h || '').toLowerCase().trim());
+    const mTid = mHdr.indexOf('typeid');
+    const mGid = mHdr.indexOf('metagroupid');
+    if (mTid !== -1 && mGid !== -1) {
+      for (let i = 1; i < mData.length; i++) {
+        metaGroupByType.set(Number(mData[i][mTid]), Number(mData[i][mGid]) || 1);
       }
     }
+  }
+
+  if (invTypesSheet && invTypesSheet.getLastRow() >= 2) {
+    const tData = invTypesSheet.getDataRange().getValues();
+    const tHdr = tData[0].map(h => String(h || '').toLowerCase().trim());
+    const tTid = tHdr.indexOf('typeid');
+    const tMeta = tHdr.indexOf('metalevel');
+    if (tTid !== -1 && tMeta !== -1) {
+      for (let i = 1; i < tData.length; i++) {
+        const tid = Number(tData[i][tTid]);
+        const mLevel = Number(tData[i][tMeta]) || 0;
+        const mGroup = metaGroupByType.get(tid) || 1;
+        if (mGroup === 1 && mLevel > 0 && mLevel <= 4) {
+          namedMetaSet.add(tid);
+        }
+      }
+    }
+  }
+
+  // 1. Pre-index Activity 1 products once (excluding Meta 1-4 drop-only items)
+  const invertedProductMap = new Map();
+  for (const [compositeKey, prodObj] of sdeProdMap.entries()) {
+    const parts = String(compositeKey).split(':');
+    const p0 = Number(parts[0]);
+    const p1 = parts.length > 1 ? Number(parts[1]) : 1;
+    const actID = (parts.length > 1 && p0 <= 10 && p1 > 10) ? p0 : p1;
+    const bpID = (parts.length > 1 && p0 <= 10 && p1 > 10) ? p1 : p0;
 
     if (actID === 1) {
-      invertedProductMap.set(Number(prodObj.productTypeID), {
+      const prodId = Number(prodObj.productTypeID);
+      if (namedMetaSet.has(prodId) && !configMap.has(bpID)) continue;
+      invertedProductMap.set(prodId, {
         bpID: bpID,
         yield: Number(prodObj.quantity) || 1
       });
     }
   }
+
+  // 2. Collect valid targets and pre-filter Activity 1 materials per target
+  const validTargets = [];
+  const allRequiredMatIds = new Set();
 
   for (let i = 1; i < overviewData.length; i++) {
     const row = overviewData[i];
@@ -1234,101 +1479,142 @@ function generateProjectedCostTable(ss) {
     const bpInfo = invertedProductMap.get(typeID);
     if (!bpInfo) continue;
 
+    const rawMats = sdeMatMap.get(bpInfo.bpID) || [];
+    const mfgMats = rawMats.filter(m => m.activityID === 1);
+    for (let j = 0; j < mfgMats.length; j++) {
+      allRequiredMatIds.add(Number(mfgMats[j].materialTypeID));
+    }
+
     validTargets.push({
       typeID: typeID,
       name: col.name !== -1 ? row[col.name] : `Item ${typeID}`,
       bpID: bpInfo.bpID,
-      yield: bpInfo.yield
+      yield: bpInfo.yield,
+      mfgMats: mfgMats
     });
-
-    const materials = sdeMatMap.get(bpInfo.bpID);
-    if (materials) {
-      materials.forEach(m => {
-        if (m.activityID === 1) allRequiredMatIds.add(Number(m.materialTypeID));
-      });
-    }
   }
 
   if (validTargets.length === 0) {
     LOG.warn("No valid targets found after filtering.");
     return;
   }
-  LOG.info(`Found ${validTargets.length} valid production targets requiring ${allRequiredMatIds.size} unique materials.`);
 
-  // --- GLOBAL PRE-LOADS ---
-  LOG.info("Fetching blended cost map, base prices, and system indexes...");
-  const costMap = _getBlendedCostMap(ss, Array.from(allRequiredMatIds), true);
+  // 3. Global pre-loads (single pass)
+  const matIdArray = Array.from(allRequiredMatIds);
+  const costMap = _getBlendedCostMap(ss, matIdArray, true);
   const sdeBasePriceMap = _getSdeBasePriceMap(ss);
-  const marketMedianMap = _getMarketMedianMap(ss); // <--- Fetch the live market data
+  const marketMedianMap = _getMarketMedianMap(ss);
   const systemIndexMap = _getSystemCostIndexMap(ss);
   const targetSystemId = _getNamedOr_(ss, 'setting_production_system', 30002187);
 
+  // Build pure Amarr market cost map matching { raw, landed } shape expected by _calculateJobFinancials
+  const brokerFeeRate = Number(_getNamedOr_(ss, 'FEE_RATE', 0.03));
+  const acqMult = 1 + brokerFeeRate;
+  const marketOnlyCostMap = new Map();
+
+  for (let i = 0; i < matIdArray.length; i++) {
+    const matId = matIdArray[i];
+    const mktPrice = Number(marketMedianMap.get(matId)) || 0;
+    const basePrice = Number(sdeBasePriceMap.get(matId)) || 0;
+    const unitPrice = mktPrice > 0 ? mktPrice : basePrice;
+
+    if (unitPrice > 0) {
+      marketOnlyCostMap.set(matId, {
+        raw: unitPrice,
+        landed: unitPrice * acqMult
+      });
+    }
+  }
+
   const allTargetBpIds = Array.from(new Set(validTargets.map(t => t.bpID)));
   const waterfallStatsMap = _buildWaterfallBlueprintStatsMap(allTargetBpIds, configMap);
-
   const amortMap = _getBpoAmortizationMap(ss);
-  LOG.info(`Amortization map loaded with ${amortMap.size} entries.`);
 
   const activeLocation = _getNamedOr_(ss, 'setting_production_structure', 'Amarr VIII (NPC)');
   const structureMap = _getStructureSettingsMap(ss);
-  const activeSetting = structureMap.get(activeLocation) || { facilityTax: 0.0, sccSurcharge: 0.0, rigBonus: 1.0, structureType: 'NPC Station' };
+  const activeSetting = structureMap.get(activeLocation) || {
+    facilityTax: 0.0,
+    sccSurcharge: 0.0,
+    rigBonus: 1.0,
+    structureType: 'NPC Station'
+  };
 
-  // --- FAST IN-MEMORY MAPPING WITH PROGRESS LOGS ---
-  LOG.info("Starting financial calculations for all targets...");
-  const outputRows = validTargets.map((target, index) => {
-    if (index > 0 && index % 100 === 0) {
-      LOG.info(`Processed ${index} / ${validTargets.length} items...`);
+  // 4. Single-pass config resolution + dual cost evaluation
+  const now = new Date();
+  const outputRows = new Array(validTargets.length);
+
+  for (let i = 0; i < validTargets.length; i++) {
+    const target = validTargets[i];
+    if (target.mfgMats.length === 0) {
+      outputRows[i] = [target.typeID, target.name, 0, "No SDE Materials", now, 0, 0];
+      continue;
     }
-
-    const materials = sdeMatMap.get(target.bpID);
-    if (!materials) return [target.typeID, target.name, 0, "No SDE Materials", new Date()];
 
     const waterfallStats = waterfallStatsMap.get(target.bpID);
     const baseConfig = _resolveSmartConfig(target.bpID, target.name, configMap, sdeMaps);
+    const meLevel = baseConfig.maxMe || 0;
+    const tierLabel = `${baseConfig.source || 'Config CSV'} (ME: ${meLevel})`;
 
-    const ME_LEVEL = baseConfig.maxMe || 0;
-
-    const financials = _calculateJobFinancials({
+    const sharedParams = {
       bpId: target.bpID,
       activityId: 1,
       ss: ss,
       runs: baseConfig.presetRuns,
       explicitConfig: baseConfig,
-      meLevel: ME_LEVEL,
-      materials: materials,
-      costMap: costMap,
+      meLevel: meLevel,
+      materials: target.mfgMats,
       amortMap: amortMap,
       baseYield: target.yield,
-      waterfallAvgCost: waterfallStats ? waterfallStats.avgCost : 0,
       actualInstallCost: undefined,
       systemId: targetSystemId,
       sdeBasePriceMap: sdeBasePriceMap,
-      marketMedianMap: marketMedianMap, // <--- Feed the beast
+      marketMedianMap: marketMedianMap,
       systemIndexMap: systemIndexMap,
       facilityConfig: activeSetting
-    });
+    };
 
-    return [target.typeID, target.name, financials.unitCost, `${baseConfig.source || 'Config CSV'} (ME: ${ME_LEVEL})`, new Date()];
-  });
+    // Col 3 (AS-IS): Blended acquisition cost + market fallback
+    const blendedFin = _calculateJobFinancials(Object.assign({}, sharedParams, {
+      costMap: costMap,
+      waterfallAvgCost: waterfallStats ? waterfallStats.avgCost : 0
+    }));
 
-  LOG.info(`Successfully generated ${outputRows.length} rows. Writing to sheet...`);
+    // Col 6 (NEW): Pure Amarr market replacement cost (zero acquisition cost)
+    const marketFin = _calculateJobFinancials(Object.assign({}, sharedParams, {
+      costMap: marketOnlyCostMap,
+      waterfallAvgCost: 0
+    }));
 
-  // --- OPTIMIZED ATOMIC WRITE (NO ANESTHESIA) ---
+    const blendedUnitCost = Number.isFinite(blendedFin.unitCost) ? blendedFin.unitCost : 0;
+    const marketUnitCost = Number.isFinite(marketFin.unitCost) ? marketFin.unitCost : 0;
+    const legacySpreadPct = marketUnitCost > 0 ? (blendedUnitCost - marketUnitCost) / marketUnitCost : 0;
+
+    outputRows[i] = [
+      target.typeID,
+      target.name,
+      blendedUnitCost,
+      tierLabel,
+      now,
+      marketUnitCost,
+      legacySpreadPct
+    ];
+  }
+
+  // 5. Atomic sheet write + single batched format call
   const SHEET_NAME = "Projected_Build_Costs";
   const RANGE_NAME = "NR_PROJECTED_BUILD_COSTS";
-  let outSheet = ss.getSheetByName(SHEET_NAME) || ss.insertSheet(SHEET_NAME);
+  const outSheet = ss.getSheetByName(SHEET_NAME) || ss.insertSheet(SHEET_NAME);
 
   const finalPayload = [
-    ["Type ID", "Item Name", "Cost", "Source Tier", "Updated"],
+    ["Type ID", "Item Name", "Cost", "Source Tier", "Updated", "Market Cost", "Legacy Spread %"],
     ...outputRows
   ];
 
   const payloadRows = finalPayload.length;
   const payloadCols = finalPayload[0].length;
-
-  // Clear only the exact block we are overwriting to prevent formula cascade stalls
   const maxRows = outSheet.getMaxRows();
   const maxCols = outSheet.getMaxColumns();
+
   if (maxRows > payloadRows) {
     outSheet.getRange(payloadRows + 1, 1, maxRows - payloadRows, Math.max(maxCols, payloadCols)).clearContent();
   }
@@ -1336,7 +1622,11 @@ function generateProjectedCostTable(ss) {
   const targetRange = outSheet.getRange(1, 1, payloadRows, payloadCols);
   targetRange.setValues(finalPayload);
 
-  // SAFE NAMED RANGE ASSIGNMENT
+  if (payloadRows > 1) {
+    const formatGrid = new Array(payloadRows - 1).fill(["#,##0.00", "0.00%"]);
+    outSheet.getRange(2, 6, payloadRows - 1, 2).setNumberFormats(formatGrid);
+  }
+
   const existingRange = ss.getNamedRanges().find(r => r.getName() === RANGE_NAME);
   if (existingRange) {
     existingRange.setRange(targetRange);
@@ -1344,7 +1634,7 @@ function generateProjectedCostTable(ss) {
     ss.setNamedRange(RANGE_NAME, targetRange);
   }
 
-  LOG.info(`Done: ${outputRows.length} items updated seamlessly via Optimized Array.`);
+  LOG.info(`Done: ${outputRows.length} items updated seamlessly.`);
 }
 
 // ----------------------------------------------------------------------
@@ -1464,6 +1754,7 @@ function _calculateJobFinancials(params) {
     bpId,
     ss,
     explicitConfig,
+    meLevel: passedMeLevel,
     baseYield = 1,
     activityId = 1,
     materials = [],
@@ -1472,12 +1763,17 @@ function _calculateJobFinancials(params) {
     actualInstallCost,
     systemId,
     sdeBasePriceMap,
+    marketMedianMap = null,
     systemIndexMap,
     structureRigBonus,
     estInstallRate,
     runs: explicitRuns,
     facilityConfig
   } = params;
+
+  const meLevel = (passedMeLevel !== undefined && passedMeLevel !== null)
+    ? Number(passedMeLevel)
+    : (explicitConfig ? explicitConfig.maxMe : 0);
 
   const resolvedRuns = (explicitRuns && Number(explicitRuns) > 0)
     ? Number(explicitRuns)
@@ -1491,8 +1787,6 @@ function _calculateJobFinancials(params) {
   const amortizationMap = passedAmortMap || _getBpoAmortizationMap(ss, new Map([[bpId, runs]]));
   const amortization = (amortizationMap.get(bpId) || 0) * runs;
 
-  const meLevel = explicitConfig ? explicitConfig.maxMe : 0;
-
   // --- CALL THE DRY BOM ENGINE ---
   const resolvedFacility = facilityConfig || { baseMeMultiplier: 1.0, rigBonus: 1.0, secScale: 1.0, taxRate: 0.0 };
 
@@ -1502,7 +1796,7 @@ function _calculateJobFinancials(params) {
   materialRequirements.forEach((jobQty, materialTypeId) => {
     const costObj = costMap?.get(materialTypeId) || { landed: 0, raw: 0 };
     const unitPrice = Number(costObj.landed) > 0 ? Number(costObj.landed) : Number(costObj.raw);
-    materialCost += (jobQty * unitPrice); // <--- FIXED: Added missing '*'
+    materialCost += (jobQty * unitPrice);
   });
 
   // --- INSTALL COST (Taxes remain separate per EVE rules) ---
@@ -1516,14 +1810,14 @@ function _calculateJobFinancials(params) {
       runs: runs,
       materials: materials,
       sdeBasePriceMap: sdeBasePriceMap,
-      marketMedianMap: params.marketMedianMap || marketMedianMap, // <--- Pass market map
-      costMap: costMap,                                           // <--- Pass cost map
+      marketMedianMap: params.marketMedianMap || marketMedianMap,
+      costMap: costMap,
       systemIndexMap: systemIndexMap,
       facilityConfig: resolvedFacility,
       structureRigBonus: resolvedFacility.rigBonus || structureRigBonus
     });
   } else {
-    installCost = materialCost * (estInstallRate || 0.05); // <--- FIXED: Added missing '*'
+    installCost = materialCost * (estInstallRate || 0.05);
   }
 
   const totalYield = Math.max(Number(baseYield) * runs, 1);
@@ -1593,9 +1887,10 @@ function _calculateProjectedTax(params) {
     baseMaterialQuantities,
     materials,
     sdeBasePriceMap,
-    marketMedianMap,
+    marketMedianMap: marketMedianMap,
     costMap,
     systemIndexMap,
+
     facilityConfig
   } = params;
 
@@ -1776,12 +2071,10 @@ function runBpcCreationLedger(ss, jobMap, skipSummary, sdeMaps, holdAnesthesia) 
         totalMaterialCost += ((costMap.get(mat.materialTypeID)?.landed || 0) * mat.quantity * job.runs);
       });
 
-      const t1MaxRuns = configMap.has(job.product_type_id) ? configMap.get(job.product_type_id).presetRuns : 300;
-
       const bpId = job.blueprint_type_id;
+      const t1MaxRuns = configMap.has(bpId) ? configMap.get(bpId).presetRuns : 300;
       const t1BpcCost = internalBpcMap.get(bpId) || marketMedianMap.get(bpId) || sdeBasePriceMap.get(bpId) || 0;
-      const t1BpcCostPerRun = t1BpcCost / t1MaxRuns;
-
+      const t1BpcCostPerRun = t1BpcCost / Math.max(1, t1MaxRuns);
       totalMaterialCost += (t1BpcCostPerRun * job.runs);
     }
     else if (job.activity_id === INDUSTRY_ACTIVITY_COPYING) {
@@ -1986,6 +2279,8 @@ function forceEmergencyLedgerRecalculation() {
   }
 }
 
+
+
 function runIndustryLedgerUpdate(ss, startTime, jobMap, sdeMaps, holdAnesthesia) {
   if (!ss || typeof ss.getSheetByName !== 'function') ss = SpreadsheetApp.getActiveSpreadsheet();
   if (!holdAnesthesia) holdAnesthesia = false;
@@ -2018,28 +2313,53 @@ function runIndustryLedgerUpdate(ss, startTime, jobMap, sdeMaps, holdAnesthesia)
 
   const existingLedger = ledgerAPI_Local.query({ source: "INDUSTRY" }) || [];
   const safeLedgerArray = Array.isArray(existingLedger) ? existingLedger : [];
-  const ledgerIds = new Set(safeLedgerArray.map(j => String(j.contract_id)));
+
+  // Index existing ledger records by job_id for O(1) lookup
+  const existingRecordMap = new Map();
+  for (let i = 0; i < safeLedgerArray.length; i++) {
+    const rec = safeLedgerArray[i];
+    if (rec && rec.contract_id !== undefined && rec.contract_id !== null) {
+      existingRecordMap.set(String(rec.contract_id), rec);
+    }
+  }
 
   const targetActivities = [1, 5, 8, 3, 4];
+  const nowMs = Date.now();
+  const LOOKBACK_DAYS = 7;
+  const cutoffMs = nowMs - (LOOKBACK_DAYS * 24 * 60 * 60 * 1000);
+  const RECALC_WINDOW_MS = 24 * 60 * 60 * 1000;
 
   const newJobs = Array.from(jobMap.values()).filter(job => {
     const jid = String(job.job_id);
     if (!['active', 'ready', 'delivered'].includes(job.status)) return false;
     if (!targetActivities.includes(parseInt(job.activity_id, 10))) return false;
 
-    const existingRecord = safeLedgerArray.find(j => String(j.contract_id) === jid);
+    let doneMs = NaN;
+    if (job.status === 'delivered') {
+      const doneDateStr = job.completed_date || job.end_date;
+      if (doneDateStr) {
+        doneMs = new Date(doneDateStr).getTime();
+        if (!isNaN(doneMs) && doneMs < cutoffMs) return false;
+      }
+    }
 
-    let meta = existingRecord && existingRecord.metadata ? existingRecord.metadata : {};
+    const existingRecord = existingRecordMap.get(jid);
+    if (!existingRecord) return true;
+
+    let meta = existingRecord.metadata || {};
     if (typeof meta === 'string') {
       try { meta = JSON.parse(meta); } catch (e) { meta = {}; }
     }
     const previousStatus = meta.last_status || null;
 
-    const statusChanged = previousStatus !== job.status;
-    const isInLedger = ledgerIds.has(jid);
+    if (previousStatus !== job.status) return true;
 
-    if (isInLedger && !statusChanged) return false;
-    return true;
+    // Recalculate delivered jobs less than 24 hours old so late snipes/ESI wallet syncs update unit_value_filled
+    if (job.status === 'delivered' && !isNaN(doneMs) && (nowMs - doneMs) <= RECALC_WINDOW_MS) {
+      return true;
+    }
+
+    return false;
   });
 
   if (newJobs.length === 0) {
@@ -2109,8 +2429,7 @@ function runIndustryLedgerUpdate(ss, startTime, jobMap, sdeMaps, holdAnesthesia)
         systemId: Number(job.solar_system_id) || _getNamedOr_(ss, 'setting_production_system', 30002187),
         sdeBasePriceMap: sdeBasePriceMap,
         systemIndexMap: systemIndexMap,
-        facilityConfig: activeSetting,
-
+        facilityConfig: activeSetting
       });
 
       ledgerObjects.push({
@@ -2142,8 +2461,6 @@ function runIndustryLedgerUpdate(ss, startTime, jobMap, sdeMaps, holdAnesthesia)
     LOG_INDUSTRY.info(`MFG Ledger -> Appended: ${result.appended} | Updated: ${result.upserted} (Total WIP Tracked: ${ledgerObjects.length})`);
   }
 }
-
-
 
 
 // ----------------------------------------------------------------------
@@ -2246,11 +2563,13 @@ function _getMasterBlueprintConfig(ss) {
     data.forEach(r => {
       const id = Number(r[col.bp_type_id]);
       if (id > 0) {
+        const rawMe = r[col.max_me];
+        const rawTe = r[col.max_te];
         configMap.set(id, {
           presetRuns: Number(r[col.preset_runs]) || 1,
           avgRuns: avgRunsIdx !== -1 ? Number(r[avgRunsIdx]) || 0 : 0,
-          maxMe: Number(r[col.max_me]) || 10,
-          maxTe: Number(r[col.max_te]) || 20
+          maxMe: (rawMe !== '' && rawMe !== null && rawMe !== undefined) ? Number(rawMe) : 10,
+          maxTe: (rawTe !== '' && rawTe !== null && rawTe !== undefined) ? Number(rawTe) : 20
         });
       }
     });
@@ -2264,7 +2583,7 @@ function _resolveSmartConfig(bpId, bpName, configMap, sdeMaps) {
   // 1. Config Sheet is the master
   if (configMap.has(bpId)) {
     const explicit = configMap.get(bpId);
-    if (explicit.maxMe > 0) {
+    if (explicit.maxMe >= 0) { // was: explicit.maxMe > 0
       // Prioritize avg_runs, fall back to presetRuns if avg_runs is missing/zero
       const resolvedRuns = (explicit.avgRuns && Number(explicit.avgRuns) > 0)
         ? Number(explicit.avgRuns)
@@ -2287,6 +2606,71 @@ function _resolveSmartConfig(bpId, bpName, configMap, sdeMaps) {
     maxTe: isTech2 ? 4 : 20,
     source: isTech2 ? "Default T2" : "Default T1"
   };
+}
+
+var _blendedSalesCache = new Map();
+var _blendedSalesLoaded = false;
+
+function _getBlendedSalesMap(ss) {
+  if (_blendedSalesLoaded) return _blendedSalesCache;
+
+  const log = (typeof LoggerEx !== 'undefined') ? LoggerEx.withTag('SALES_ENGINE') : console;
+  let rawData = null;
+
+  try {
+    const namedRange = ss.getRangeByName("NR_BLENDED_SALES");
+    if (namedRange) {
+      rawData = namedRange.getValues();
+    }
+  } catch (e) {
+    log.warn("Named range NR_BLENDED_SALES lookup failed: " + e.message);
+  }
+
+  if (!rawData) {
+    const sheet = ss.getSheetByName("Blended_Sales");
+    if (sheet && sheet.getLastRow() >= 2) {
+      rawData = sheet.getDataRange().getValues();
+    }
+  }
+
+  if (rawData && rawData.length >= 2) {
+    const headers = rawData[0].map(h => String(h || '').toLowerCase().trim());
+    const idx = {
+      type_id: headers.indexOf('type_id'),
+      qty_3d: headers.indexOf('qty_3d'),
+      qty_5d: headers.indexOf('qty_5d'),
+      qty_7d: headers.indexOf('qty_7d'),
+      qty_30d: headers.indexOf('qty_30d'),
+      qty_90d: headers.indexOf('qty_90d'),
+      qty_lifetime: headers.findIndex(h =>
+        h === 'qty_lifetime' || h === 'qty_total' || h === 'qty_weighted_average' || h === 'total_qty'
+      )
+    };
+
+    if (idx.type_id !== -1) {
+      const cleanNum = (v) => (typeof v === 'number') ? v : parseFloat(String(v || 0).replace(/[^0-9.-]/g, '')) || 0;
+
+      for (let i = 1; i < rawData.length; i++) {
+        const row = rawData[i];
+        const tid = parseInt(row[idx.type_id], 10);
+        if (!tid || tid <= 0) continue;
+
+        _blendedSalesCache.set(tid, {
+          qty_3d: idx.qty_3d !== -1 ? cleanNum(row[idx.qty_3d]) : 0,
+          qty_5d: idx.qty_5d !== -1 ? cleanNum(row[idx.qty_5d]) : 0,
+          qty_7d: idx.qty_7d !== -1 ? cleanNum(row[idx.qty_7d]) : 0,
+          qty_30d: idx.qty_30d !== -1 ? cleanNum(row[idx.qty_30d]) : 0,
+          qty_90d: idx.qty_90d !== -1 ? cleanNum(row[idx.qty_90d]) : 0,
+          qty_lifetime: idx.qty_lifetime !== -1 ? cleanNum(row[idx.qty_lifetime]) : 0
+        });
+      }
+    } else {
+      log.warn("Blended_Sales missing 'type_id' column. Headers found: " + headers.join(', '));
+    }
+  }
+
+  _blendedSalesLoaded = true;
+  return _blendedSalesCache;
 }
 
 // Global memory cache for the duration of the script run
@@ -2638,7 +3022,7 @@ function _updateBpoConfigFromAudit(ss, blueprints) {
       } else {
         current.bpcCount += qty;
         current.totalRuns += (runsOnBp * qty);
-        
+
         // Track run frequency for true weighted mode selection
         current.runDistribution[runsOnBp] = (current.runDistribution[runsOnBp] || 0) + qty;
       }
@@ -2703,7 +3087,7 @@ function _updateBpoConfigFromAudit(ss, blueprints) {
 
       const avgMe = Math.round(liveAssetData.totalMe / liveAssetData.totalPhysicalItems);
       const avgTe = Math.round(liveAssetData.totalTe / liveAssetData.totalPhysicalItems);
-      
+
       // WEIGHTED MODE: Find the most frequent run count (mode) or fallback to rounded average
       let dominantRuns = 0;
       let maxCount = 0;
@@ -2743,7 +3127,7 @@ function _updateBpoConfigFromAudit(ss, blueprints) {
       const bpName = nameMap.get(hangarBpId) || `Blueprint ${hangarBpId}`;
       const avgMe = Math.round(liveAssetData.totalMe / liveAssetData.totalPhysicalItems);
       const avgTe = Math.round(liveAssetData.totalTe / liveAssetData.totalPhysicalItems);
-      
+
       let dominantRuns = 0;
       let maxCount = 0;
       for (const [runs, count] of Object.entries(liveAssetData.runDistribution)) {
@@ -2765,7 +3149,7 @@ function _updateBpoConfigFromAudit(ss, blueprints) {
       if (teColIndex !== -1) appendRow[teColIndex] = Math.min(avgTe, 20);
       if (totalRunsIdx !== -1) appendRow[totalRunsIdx] = liveAssetData.totalRuns;
       if (avgRunsIdx !== -1) appendRow[avgRunsIdx] = avgRuns;
-      if (totalBpoIdx !== -1) appendRow[totalBpoIdx] = liveAssetData.totalBpoIdx || 0;
+      if (totalBpoIdx !== -1) appendRow[totalBpoIdx] = liveAssetData.bpoCount || 0;
       if (hardCapIdx !== -1) appendRow[hardCapIdx] = 300;
       if (dailyQuotaIdx !== -1) appendRow[dailyQuotaIdx] = 0;
 
@@ -2894,11 +3278,12 @@ function _getSdeMaps(ss) {
   const prodData = prodSheet.getDataRange().getValues();
 
   // Load Materials
+  // Load Materials (Include 11 = Reactions)
   const matCol = _getColIndexMap(matData[0], ['typeID', 'activityID', 'materialTypeID', 'quantity']);
   for (let i = 1; i < matData.length; i++) {
     const r = matData[i];
     const act = Number(r[matCol.activityID]);
-    if ([1, 5, 8, 3, 4].includes(act)) {
+    if ([1, 5, 8, 3, 4, 11].includes(act)) {
       const bp = Number(r[matCol.typeID]);
       if (!res.sdeMatMap.has(bp)) res.sdeMatMap.set(bp, []);
       res.sdeMatMap.get(bp).push({
@@ -2909,12 +3294,12 @@ function _getSdeMaps(ss) {
     }
   }
 
-  // Load Products
+  // Load Products (Include 11 = Reactions)
   const prodCol = _getColIndexMap(prodData[0], ['typeID', 'activityID', 'productTypeID', 'quantity']);
   for (let i = 1; i < prodData.length; i++) {
     const r = prodData[i];
     const act = Number(r[prodCol.activityID]);
-    if (act === 1 || act === 8) {
+    if (act === 1 || act === 8) { //TODO: Make Reactions Optional
       const key = `${act}:${Number(r[prodCol.typeID])}`;
       res.sdeProdMap.set(key, {
         productTypeID: Number(r[prodCol.productTypeID]),
@@ -2958,6 +3343,50 @@ function _getSdeMaps(ss) {
 
   _SDE_CACHE = res;
   return res;
+}
+
+function _buildMfgProductLookup(sdeProdMap) {
+  const lookup = new Map();
+  for (const [key, prodObj] of sdeProdMap.entries()) {
+    if (key.startsWith("1:")) {
+      const pid = Number(prodObj.productTypeID);
+      const bpId = Number(key.split(":")[1]);
+      if (pid > 0 && bpId > 0 && !lookup.has(pid)) {
+        lookup.set(pid, {
+          bpId: bpId,
+          unitsPerRun: Number(prodObj.quantity) || 1
+        });
+      }
+    }
+  }
+  return lookup;
+}
+
+function _explodeMfgRecursive(targetMap, productId, unitsNeeded, prodLookup, sdeMatMap, configMap, facility, depth = 0) {
+  if (depth > 5 || unitsNeeded <= 0) return;
+
+  const info = prodLookup.get(productId);
+  if (!info) return; // Leaf node (raw minerals, composite moon mats, PI, salvage)
+
+  const sdeMats = sdeMatMap.get(info.bpId);
+  if (!sdeMats) return;
+
+  const cfg = configMap.get(info.bpId) || {};
+  const me = (cfg.maxMe !== undefined && cfg.maxMe !== '')
+    ? Number(cfg.maxMe)
+    : ((cfg.me !== undefined && cfg.me !== '') ? Number(cfg.me) : 10);
+
+  const runsNeeded = unitsNeeded / info.unitsPerRun;
+  // Compute 100-run batch BOM and scale linearly to avoid per-run rounding distortion
+  const batchBom = _calculateRawBOM(sdeMats, 100, me, facility, 1);
+
+  batchBom.forEach((qtyPer100, matId) => {
+    const matUnits = (qtyPer100 / 100.0) * runsNeeded;
+    if (matUnits > 0) {
+      targetMap.set(matId, (targetMap.get(matId) || 0) + matUnits);
+      _explodeMfgRecursive(targetMap, matId, matUnits, prodLookup, sdeMatMap, configMap, facility, depth + 1);
+    }
+  });
 }
 
 var SdeMaterialsMapCache = null;
@@ -3121,13 +3550,13 @@ function _getMarketMedianMap(ss) {
   return new Map();
 }
 
-var _cacheMarketPriceMapFor = null;
+var _cacheMarketPriceMapFor = {};
 function getMarketPriceMapFor(ss, Attribute) {
-  if (_cacheMarketPriceMapFor) return _cacheMarketPriceMapFor;
+  let targetAttr = (Attribute || "median_sell").toLowerCase().trim().replace(/\s+/g, '_');
+  if (_cacheMarketPriceMapFor[targetAttr]) return _cacheMarketPriceMapFor[targetAttr];
+
   const map = new Map();
   const NR_Prices = "NR_MARKET_MEDIAN_DATA";
-
-  let targetAttr = (Attribute || "median_sell").toLowerCase().trim().replace(/\s+/g, '_');
   let data;
 
   try {
@@ -3167,7 +3596,8 @@ function getMarketPriceMapFor(ss, Attribute) {
   } catch (e) {
     console.error(`CRITICAL ERROR in getMarketPriceMapFor: ${e.message}`);
   }
-  _cacheMarketPriceMapFor = map;
+
+  _cacheMarketPriceMapFor[targetAttr] = map;
   return map;
 }
 var _structureSettingsCache = null;
@@ -3286,25 +3716,35 @@ function _getSdeBasePriceMap(ss) {
 // ----------------------------------------------------------------------
 // --- FETCHERS & ESI INGESTION ---
 // ----------------------------------------------------------------------
+let _cachedJobMap = null;
 
-function _getJobMap(ss) {
+function _getJobMap(ss, forceRefresh = false) {
+  if (_cachedJobMap && !forceRefresh) return _cachedJobMap;
+
   const range = ss.getRangeByName("NR_ESI_CORP_JOBS");
   if (!range) throw new Error("Named Range 'NR_ESI_CORP_JOBS' not found!");
 
   const data = range.getValues();
-  if (data.length <= 1) return new Map();
+  if (data.length <= 1) {
+    _cachedJobMap = new Map();
+    return _cachedJobMap;
+  }
 
-  const headers = data[0];
+  const headers = data[0].map(h => String(h || "").trim());
   const jobMap = new Map();
 
   for (let i = 1; i < data.length; i++) {
     const row = data[i];
     const job = {};
-    headers.forEach((h, colIdx) => job[h] = row[colIdx]);
+    headers.forEach((h, colIdx) => {
+      if (h) job[h] = row[colIdx];
+    });
 
-    if (job.job_id) jobMap.set(job.job_id.toString(), job);
+    if (job.job_id) jobMap.set(String(job.job_id).trim(), job);
   }
-  return jobMap;
+
+  _cachedJobMap = jobMap;
+  return _cachedJobMap;
 }
 
 function _getNewCompletedJobs(jobMap, processedJobIds, activityIds) {

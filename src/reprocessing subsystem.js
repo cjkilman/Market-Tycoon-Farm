@@ -11,12 +11,6 @@ function trigger_generateReprocessedValueTable() {
   generateReprocessedValueTable(ss);
 }
 
-
-
-
-
-
-
 /**
  * Loads the SDE Ore and Group Processing Skill Map
  */
@@ -83,14 +77,20 @@ function getCharacterSkillMap(ss) {
 
 /**
  * REPROCESSING CONFIGURATION ENGINE (Driven by 'Reprocess Items' C3)
+ * Splits Scrapmetal (locked 0.50 base) from Ore/Ice (Structure/Rig + Repro + ReproEff + Ore Skill + Implant).
  */
 function getReprocessingConfig(ss) {
   if (!ss) ss = SpreadsheetApp.getActiveSpreadsheet();
   const config = {
     locationName: "Amarr VIII (NPC)",
     baseYield: 0.50,
+    oreBaseYield: 0.50,
     tax: 0.00,
-    scrapmetalMultiplier: 1.08 // Default fallback (Scrapmetal IV)
+    reprocessingMultiplier: 1.00,
+    reprocessingEffMultiplier: 1.00,
+    scrapmetalMultiplier: 1.08,
+    implantMultiplier: 1.00,
+    skillMultipliers: {} // Lowercase skill name -> validated multiplier (Level 0 forced to 1.00)
   };
 
   try {
@@ -103,15 +103,32 @@ function getReprocessingConfig(ss) {
       }
     }
 
-    // 2. Fetch Character Skills from 'Character_Profile'
+    // 2. Fetch ALL Character Skills & Implants from 'Character_Profile'
     const charSheet = ss.getSheetByName("Character_Profile");
     if (charSheet) {
       const charData = charSheet.getDataRange().getValues();
       for (let i = 1; i < charData.length; i++) {
-        if (String(charData[i][0]).trim() === "Scrapmetal Processing") {
-          const charMultiplier = parseFloat(charData[i][2]);
-          if (!isNaN(charMultiplier)) config.scrapmetalMultiplier = charMultiplier;
-          break;
+        const rawName = String(charData[i][0] || "").trim();
+        if (!rawName) continue;
+
+        const key = rawName.toLowerCase();
+        const levelVal = charData[i][1];
+        const rawMult = parseFloat(charData[i][2]);
+
+        // Guard: If skill Level is explicitly 0, force multiplier to 1.00 even if Col C says 1.10
+        const isZeroLevel = (levelVal === 0 || String(levelVal).trim() === "0");
+        const validMult = isZeroLevel ? 1.00 : (!isNaN(rawMult) && rawMult > 0 ? rawMult : 1.00);
+
+        config.skillMultipliers[key] = validMult;
+
+        if (key === "reprocessing") {
+          config.reprocessingMultiplier = validMult;
+        } else if (key === "reprocessing efficiency") {
+          config.reprocessingEffMultiplier = validMult;
+        } else if (key === "scrapmetal processing") {
+          config.scrapmetalMultiplier = validMult;
+        } else if (key.includes("beancounter") || key.includes("rx-8") || key.includes("implant")) {
+          config.implantMultiplier = validMult;
         }
       }
     }
@@ -121,7 +138,7 @@ function getReprocessingConfig(ss) {
     if (structSheet) {
       const structData = structSheet.getDataRange().getValues();
       const headers = structData[0].map(h => String(h).trim().toLowerCase());
-      
+
       const locIdx = headers.indexOf('location nickname');
       const yieldIdx = headers.indexOf('base yield');
       const taxIdx = headers.indexOf('tax');
@@ -130,16 +147,18 @@ function getReprocessingConfig(ss) {
         for (let i = 1; i < structData.length; i++) {
           const rowLoc = String(structData[i][locIdx]).trim();
           if (rowLoc.toLowerCase() === config.locationName.toLowerCase()) {
-            
             const yieldVal = parseFloat(structData[i][yieldIdx]);
-            if (!isNaN(yieldVal)) config.baseYield = yieldVal;
+            if (!isNaN(yieldVal) && yieldVal > 0) {
+              config.baseYield = yieldVal;
+              config.oreBaseYield = yieldVal;
+            }
 
-            if (taxIdx !== -1 && structData[i][taxIdx] !== "") {
+            if (taxIdx !== -1 && structData[i][taxIdx] !== "" && structData[i][taxIdx] !== null) {
               const taxStr = String(structData[i][taxIdx]).replace('%', '').trim();
               const taxVal = parseFloat(taxStr) / 100;
-              if (!isNaN(taxVal)) config.tax = taxVal;
+              config.tax = !isNaN(taxVal) ? taxVal : 0.00;
             } else {
-              config.tax = 0.00; // Default to 0% if blank/NaN (like NPC stations)
+              config.tax = 0.00;
             }
             break;
           }
@@ -147,28 +166,69 @@ function getReprocessingConfig(ss) {
       }
     }
 
-    // 4. Calculate Final Efficiency
-    config.efficiency = config.baseYield * config.scrapmetalMultiplier * (1 - config.tax);
+    // 4. Compute Reference Efficiencies (Scrapmetal vs. Generic Ore)
+    const taxFactor = 1 - config.tax;
+    config.scrapEfficiency = 0.50 * config.scrapmetalMultiplier * taxFactor;
+    config.oreBaseEfficiency = config.oreBaseYield * config.reprocessingMultiplier * config.reprocessingEffMultiplier * config.implantMultiplier * taxFactor;
+    config.efficiency = config.scrapEfficiency;
 
   } catch (e) {
     console.warn("Reprocessing Config fallback used due to error: " + e.message);
-    config.efficiency = 0.50 * 1.08 * 1.0; 
+    config.scrapEfficiency = 0.50 * 1.08;
+    config.oreBaseEfficiency = 0.50;
+    config.efficiency = config.scrapEfficiency;
   }
 
   return config;
 }
 
+/**
+ * Returns (rawPrice + compressedPrice) / 2 when both exist in costMap,
+ * or falls back to whichever non-zero price exists.
+ */
+function getBlendedOrePairPrice(tid, typeMap, typeByName, costMap) {
+  const extract = (id) => {
+    if (!id) return 0;
+    const obj = costMap.get(id);
+    if (!obj) return 0;
+    if (typeof obj === 'object') return obj.landed ?? obj.raw ?? 0;
+    return Number(obj) || 0;
+  };
+
+  const info = typeMap.get(tid);
+  if (!info || !info.typeName) return extract(tid);
+
+  const baseName = info.typeName.replace(/^Compressed\s+/i, '').trim().toLowerCase();
+  const rawInfo = typeByName.get(baseName);
+  const compInfo = typeByName.get(`compressed ${baseName}`);
+
+  // Non-ore item (no compressed counterpart in SDE)
+  if (!rawInfo || !compInfo) return extract(tid);
+
+  const rawPrice = extract(rawInfo.typeID);
+  const compPrice = extract(compInfo.typeID);
+
+  if (rawPrice > 0 && compPrice > 0) return (rawPrice + compPrice) / 2;
+  return rawPrice > 0 ? rawPrice : compPrice;
+}
 
 /**
- * REPROCESS CORE ENGINE (Raw Feed Execution - Mixed Batch Ready)
+ * REPROCESS CORE ENGINE (Raw Feed Execution - Mixed Batch + Compress-Merge + Pair-Avg Cost)
  */
 function processReprocessingCore(ss, rawData, headerRow, options = {}) {
-  const { 
-    onlyProcessValidBatches = true, 
-    onItemProcessed = null 
+  const {
+    onlyProcessValidBatches = true,
+    compressAndMergeOres = true,
+    onItemProcessed = null
   } = options;
 
   const LOG = (typeof LoggerEx !== 'undefined') ? LoggerEx.withTag('ReproCore') : console;
+
+  if (!rawData || rawData.length <= headerRow + 1 || !rawData[headerRow]) {
+    LOG.info("Reprocessing Core: No data rows found to process.");
+    return { masterAggregation: new Map(), detailedResults: [] };
+  }
+
   const headers = rawData[headerRow].map(h => String(h).trim().toLowerCase());
 
   const colIdx = {
@@ -182,42 +242,126 @@ function processReprocessingCore(ss, rawData, headerRow, options = {}) {
   }
 
   const materialMap = getSdeMaterialMap(ss);
-  const typeMap = getSdeTypeEngine(ss).byId; 
+  const typeEngine = getSdeTypeEngine(ss);
+  const typeMap = typeEngine.byId;
+  const typeByName = typeEngine.byName;
 
+  // --- 1. PRE-COLLECT TYPE IDS (INCLUDING RAW + COMPRESSED PAIRS) & OUTPUT MINERALS ---
+  const binTypeIds = new Set();
   const materialIdsToPrice = new Set();
-  materialMap.forEach(matList => {
-    matList.forEach(m => materialIdsToPrice.add(Number(m.matID)));
-  });
+
+  for (let i = headerRow + 1; i < rawData.length; i++) {
+    const tid = parseInt(rawData[i][colIdx.typeId], 10);
+    if (!tid || isNaN(tid)) continue;
+    const matList = materialMap.get(tid);
+    if (!matList) continue;
+
+    binTypeIds.add(tid);
+
+    // Pre-fetch both raw and compressed IDs so costMap has both for (raw + comp) / 2
+    const tName = (typeMap.get(tid)?.typeName || '').trim();
+    if (tName) {
+      const baseName = tName.replace(/^Compressed\s+/i, '').trim().toLowerCase();
+      const rawInfo = typeByName.get(baseName);
+      const compInfo = typeByName.get(`compressed ${baseName}`);
+      if (rawInfo) binTypeIds.add(rawInfo.typeID);
+      if (compInfo) binTypeIds.add(compInfo.typeID);
+    }
+
+    for (let j = 0; j < matList.length; j++) {
+      materialIdsToPrice.add(Number(matList[j].matID));
+    }
+  }
+
+  if (binTypeIds.size === 0) {
+    LOG.info("Reprocessing Core: No reprocessable items found in input rows.");
+    return { masterAggregation: new Map(), detailedResults: [] };
+  }
 
   const mineralPriceMap = _getBlendedCostMap(ss, Array.from(materialIdsToPrice), true);
-  const costMap = _getBlendedCostMap(ss, Array.from(materialMap.keys()), false);
+  const costMap = _getBlendedCostMap(ss, Array.from(binTypeIds), false);
 
-  // --- 1. LOAD CONFIG & SKILL MAPS ONCE ---
-  const config = getReprocessingConfig(ss); // Gets baseYield and tax from C3
-  const sdeSkillMap = getSdeSkillMap(ss);   // Gets the SDE Group-to-Skill mapping
-  const charSkillMap = getCharacterSkillMap(ss); // Gets your Character's multipliers
+  // --- 2. LOAD CONFIG & SKILL MAPS ONCE ---
+  const config = getReprocessingConfig(ss);
+  const sdeSkillMap = getSdeSkillMap(ss);
+  const taxFactor = 1 - (config.tax || 0);
+  const scrapEfficiency = config.scrapEfficiency ?? (0.50 * (config.scrapmetalMultiplier || 1.08) * taxFactor);
+  const oreBaseEfficiency = config.oreBaseEfficiency ?? (
+    (config.oreBaseYield || config.baseYield || 0.50) *
+    (config.reprocessingMultiplier || 1.00) *
+    (config.reprocessingEffMultiplier || 1.00) *
+    (config.implantMultiplier || 1.00) *
+    taxFactor
+  );
+  const skillMultipliers = config.skillMultipliers || {};
 
+  // --- 2.5 CONSOLIDATE RAW + COMPRESSED ORE STACKS & APPLY (RAW + COMPRESSED) / 2 PRICE ---
+  const mergedStacks = new Map();
+
+  for (let i = headerRow + 1; i < rawData.length; i++) {
+    const row = rawData[i];
+    const origTypeId = parseInt(row[colIdx.typeId], 10);
+    const qty = parseInt(row[colIdx.qty], 10) || 0;
+
+    if (!origTypeId || isNaN(origTypeId) || qty <= 0) continue;
+    if (!materialMap.has(origTypeId)) continue;
+
+    const origInfo = typeMap.get(origTypeId) || {};
+    const origName = origInfo.typeName || `Unknown Item (${origTypeId})`;
+    const targetSkillName = (sdeSkillMap.get(origTypeId) || 'scrapmetal processing').toLowerCase();
+    const isOreOrIce = (targetSkillName !== 'scrapmetal processing');
+
+    const unitCost = getBlendedOrePairPrice(origTypeId, typeMap, typeByName, costMap);
+
+    let stackKey = `id:${origTypeId}`;
+    let canonicalId = origTypeId;
+    let canonicalName = origName;
+
+    if (compressAndMergeOres && isOreOrIce) {
+      const baseName = origName.replace(/^Compressed\s+/i, '').trim();
+      const compInfo = typeByName.get(`compressed ${baseName.toLowerCase()}`);
+      if (compInfo && materialMap.has(compInfo.typeID)) {
+        stackKey = `ore:${baseName.toLowerCase()}`;
+        canonicalId = compInfo.typeID;
+        canonicalName = compInfo.typeName;
+      }
+    }
+
+    if (!mergedStacks.has(stackKey)) {
+      mergedStacks.set(stackKey, {
+        typeId: canonicalId,
+        typeName: canonicalName,
+        totalQty: 0,
+        unitCost: unitCost
+      });
+    }
+
+    const entry = mergedStacks.get(stackKey);
+    entry.totalQty += qty;
+    if (unitCost > 0) entry.unitCost = unitCost;
+  }
+
+  // --- 3. PROCESS MERGED STACKS ---
   const masterAggregation = new Map();
   const detailedResults = [];
   let skippedIncomplete = 0;
 
-  for (let i = headerRow + 1; i < rawData.length; i++) {
-    const row = rawData[i];
-    const typeId = parseInt(row[colIdx.typeId], 10);
-    const totalQty = parseInt(row[colIdx.qty], 10) || 0;
-
-    if (!typeId || isNaN(typeId)) continue;
+  for (const stack of mergedStacks.values()) {
+    const typeId = stack.typeId;
+    const totalQty = stack.totalQty;
+    const materials = materialMap.get(typeId);
+    if (!materials) continue;
 
     const typeInfo = typeMap.get(typeId) || {};
     const portionSize = typeInfo.portionSize || 1;
-    const groupID = typeInfo.groupID || 0; // Requires groupID from type engine
 
-    // Evaluate each row's quantity directly against its portion size
     let batches = 0;
     if (portionSize === 1) {
-      batches = totalQty; // Unstackable modules/crystals processed per unit
-    } else {
+      batches = totalQty;
+    } else if (onlyProcessValidBatches) {
       batches = Math.floor(totalQty / portionSize);
+    } else {
+      batches = totalQty / portionSize;
     }
 
     if (batches <= 0) {
@@ -225,34 +369,36 @@ function processReprocessingCore(ss, rawData, headerRow, options = {}) {
       continue;
     }
 
-    const materials = materialMap.get(typeId);
-    if (!materials) continue;
+    const targetSkillName = (sdeSkillMap.get(typeId) || 'scrapmetal processing').toLowerCase();
+    const isScrapmetal = (targetSkillName === 'scrapmetal processing');
 
-    // --- 2. ROW-BY-ROW SKILL EFFICIENCY MATH ---
-    // Look up the required skill from SDE_SkillMap, fallback to scrapmetal
-    const targetSkillName = sdeSkillMap.get(groupID) || 'scrapmetal processing';
-    
-    // Grab character multiplier, fallback to 1.08 if missing
-    const skillMultiplier = charSkillMap.get(targetSkillName) || charSkillMap.get('scrapmetal processing') || 1.08;
-    
-    // Calculate unique efficiency for this specific item row
-    const rowEfficiency = config.baseYield * skillMultiplier * (1 - config.tax);
+    let rowEfficiency = 0;
+    if (isScrapmetal) {
+      rowEfficiency = scrapEfficiency;
+    } else {
+      const specificOreMult = skillMultipliers[targetSkillName] ?? 1.00;
+      rowEfficiency = oreBaseEfficiency * specificOreMult;
+    }
 
-    const costObj = costMap.get(typeId);
-    const inputUnitCost = (costObj && typeof costObj.landed === 'number') ? costObj.landed : 0;
-    const totalAcqCost = inputUnitCost > 0 ? inputUnitCost * (batches * portionSize) : -1;
+    const processedUnits = (portionSize === 1) ? totalQty : (batches * portionSize);
+    const totalAcqCost = stack.unitCost > 0 ? (stack.unitCost * processedUnits) : 0;
 
-    // --- 3. APPLY ROW EFFICIENCY ---
-    const derivedYields = deriveEffectiveMaterialCosts(materials, rowEfficiency, batches, mineralPriceMap, totalAcqCost / batches);
+    const derivedYields = deriveEffectiveMaterialCosts(
+      materials,
+      rowEfficiency,
+      batches,
+      mineralPriceMap,
+      totalAcqCost
+    );
 
     const itemResult = {
       typeId: typeId,
-      typeName: typeInfo.typeName || `Unknown Item (${typeId})`,
+      typeName: stack.typeName,
       totalQty: totalQty,
       batches: batches,
       yields: derivedYields,
       totalMeltValue: derivedYields.reduce((sum, y) => sum + (y.yieldQty * (y.marketUnitPrice || 0)), 0),
-      marketCost: inputUnitCost * totalQty
+      marketCost: stack.unitCost * totalQty
     };
 
     if (onItemProcessed) onItemProcessed(itemResult);
@@ -266,10 +412,12 @@ function processReprocessingCore(ss, rawData, headerRow, options = {}) {
     });
   }
 
-  LOG.info(`Processed raw rows. Skipped ${skippedIncomplete} items due to quantity being below portion size.`);
+  LOG.info(`Processed ${detailedResults.length} merged stacks. Skipped ${skippedIncomplete} stacks below portion size (${onlyProcessValidBatches ? 'strict batch mode' : 'preview mode'}).`);
 
   return { masterAggregation, detailedResults };
 }
+
+
 
 function trigger_reprocessItemsToLedger() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -456,23 +604,30 @@ function calculateMeltValue(materials, efficiency, batchCount, priceMap) {
   let totalValue = 0;
   const yieldDetails = [];
 
+  if (!Array.isArray(materials) || batchCount <= 0 || efficiency <= 0) {
+    return { totalValue: 0, yields: yieldDetails };
+  }
+
   materials.forEach(mat => {
-    // THE FIX: EVE calculates the yield for the ENTIRE STACK before flooring.
-    // Our previous logic floored it per batch, causing us to lose decimal dust 
-    // on every single batch multiplier across large stacks.
-    const yieldQty = Math.floor(mat.qty * batchCount * efficiency);
+    // Round to 6 decimals before Math.floor to prevent IEEE-754 float drift on exact yields
+    const yieldQty = Math.floor(Number((mat.qty * batchCount * efficiency).toFixed(6)));
+    if (yieldQty <= 0) return;
 
-    let unitPrice = priceMap.get(Number(mat.matID));
-    if (!unitPrice || unitPrice <= 0) {
-      unitPrice = 1;
-    }
+    const rawEntry = priceMap ? priceMap.get(Number(mat.matID)) : 0;
+    const extractedPrice = (typeof rawEntry === 'object' && rawEntry !== null)
+      ? (rawEntry.landed ?? rawEntry.raw ?? 0)
+      : Number(rawEntry);
 
+    const unitPrice = (extractedPrice > 0 && !isNaN(extractedPrice)) ? extractedPrice : 0;
     const matValue = yieldQty * unitPrice;
 
     totalValue += matValue;
-    if (yieldQty > 0) {
-      yieldDetails.push({ id: mat.matID, qty: yieldQty, value: matValue, unitPrice: unitPrice });
-    }
+    yieldDetails.push({
+      id: Number(mat.matID),
+      qty: yieldQty,
+      value: matValue,
+      unitPrice: unitPrice
+    });
   });
 
   return { totalValue: totalValue, yields: yieldDetails };
@@ -501,7 +656,7 @@ function deriveEffectiveMaterialCosts(materials, efficiency, batchCount, priceMa
 
   if (!melt.totalValue || melt.totalValue <= 0) return [];
 
-  const costRatio = (acquisitionCost <= 0) ? 1.0 : (acquisitionCost / melt.totalValue);
+  const costRatio = (acquisitionCost <= 0) ? 0 : (acquisitionCost / melt.totalValue);
 
   return melt.yields.map(y => {
     // Ensure y.unitPrice is treated as a number
@@ -632,9 +787,11 @@ function generateReprocessedValueTable(ss) {
 
   const materialMap = getSdeMaterialMap(ss);
   let typeMap = new Map();
+  let typeByName = new Map();
   try {
     const typeEngine = getSdeTypeEngine(ss);
     if (typeEngine && typeEngine.byId) typeMap = typeEngine.byId;
+    if (typeEngine && typeEngine.byName) typeByName = typeEngine.byName;
   } catch (e) {
     LOG.warn("getSdeTypeEngine missing or failed. Defaulting to empty names.");
   }
@@ -662,34 +819,58 @@ function generateReprocessedValueTable(ss) {
     LOG.warn("_getBlendedCostMap missing or failed. Defaulting prices to 0.");
   }
 
+  // 3. LOAD CONFIG & SKILL MAPS ONCE (Matches processReprocessingCore 1:1)
   const config = getReprocessingConfig(ss);
-  const efficiency = config.efficiency;
+  const sdeSkillMap = getSdeSkillMap(ss);
+  const taxFactor = 1 - (config.tax || 0);
+  const scrapEfficiency = config.scrapEfficiency ?? (0.50 * (config.scrapmetalMultiplier || 1.08) * taxFactor);
+  const oreBaseEfficiency = config.oreBaseEfficiency ?? (
+    (config.oreBaseYield || config.baseYield || 0.50) *
+    (config.reprocessingMultiplier || 1.00) *
+    (config.reprocessingEffMultiplier || 1.00) *
+    (config.implantMultiplier || 1.00) *
+    taxFactor
+  );
+  const skillMultipliers = config.skillMultipliers || {};
 
-  // 3. VECTORIZED IN-MEMORY MAPPING (O(N) single-pass)
+  // 4. VECTORIZED IN-MEMORY MAPPING (O(N) single-pass)
   const outputRows = [];
   const now = new Date();
 
   for (let i = 0, len = allProcessableIds.length; i < len; i++) {
     const tid = allProcessableIds[i];
     const materials = materialMap.get(tid);
-    const typeInfo = typeMap.get(tid) || {};
-
     if (!materials) continue;
 
-    let meltValue = 0.0;
+    const typeInfo = typeMap.get(tid) || {};
     const portionSize = typeInfo.portionSize || typeInfo.portion || 1;
+
+    const targetSkillName = (sdeSkillMap.get(tid) || 'scrapmetal processing').toLowerCase();
+    const isScrapmetal = (targetSkillName === 'scrapmetal processing');
+
+    let rowEfficiency = 0;
+    if (isScrapmetal) {
+      rowEfficiency = scrapEfficiency;
+    } else {
+      const specificOreMult = skillMultipliers[targetSkillName] ?? 1.00;
+      rowEfficiency = oreBaseEfficiency * specificOreMult;
+    }
+
+    let meltValue = 0.0;
 
     for (let j = 0, mLen = materials.length; j < mLen; j++) {
       const mat = materials[j];
-      const qtyPerUnit = (mat.qty * efficiency) / portionSize;
+      const qtyPerUnit = (mat.qty * rowEfficiency) / portionSize;
       const priceObj = mineralPriceMap.get(Number(mat.matID));
-      const price = (priceObj && typeof priceObj.raw === 'number') ? priceObj.raw : 0.0;
+      const price = (typeof priceObj === 'object' && priceObj !== null)
+        ? (priceObj.landed ?? priceObj.raw ?? 0.0)
+        : (Number(priceObj) || 0.0);
 
       meltValue += (qtyPerUnit * price);
     }
 
-    const rawCostObj = costMap.get(tid);
-    const marketCost = (typeof rawCostObj === 'object' && rawCostObj !== null) ? (rawCostObj.raw || 0.0) : (Number(rawCostObj) || 0.0);
+    const marketCost = getBlendedOrePairPrice(tid, typeMap, typeByName, costMap);
+
     const profit = meltValue - marketCost;
     const margin = marketCost > 0 ? (profit / marketCost) : 0.0;
 
@@ -709,7 +890,7 @@ function generateReprocessedValueTable(ss) {
     return;
   }
 
-  // 4. SORT IN MEMORY BY MARGIN % DESCENDING
+  // 5. SORT IN MEMORY BY MARGIN % DESCENDING
   outputRows.sort((a, b) => b[5] - a[5]);
 
   const finalPayload = [
@@ -717,7 +898,7 @@ function generateReprocessedValueTable(ss) {
     ...outputRows
   ];
 
-  // 5. SURGICAL SHEET WRITE (THE FIX)
+  // 6. SURGICAL SHEET WRITE
   const SHEET_NAME = "Reprocessed_Material_Values";
   const RANGE_NAME = "NR_REPRO_VALUE_TABLE";
   let outSheet = ss.getSheetByName(SHEET_NAME) || ss.insertSheet(SHEET_NAME);
@@ -726,18 +907,16 @@ function generateReprocessedValueTable(ss) {
   const payloadCols = finalPayload[0].length;
   const currentRows = outSheet.getMaxRows();
 
-  // Resize canvas strictly to the payload size (prevents thrashing and bloat)
   if (currentRows < payloadRows) {
     outSheet.insertRowsAfter(currentRows, payloadRows - currentRows);
   } else if (currentRows > payloadRows + 50) {
     outSheet.deleteRows(payloadRows + 1, currentRows - payloadRows);
   }
 
-  // Atomic Overwrite. No clearContents() which triggers full sheet UI recalculations.
   const targetRange = outSheet.getRange(1, 1, payloadRows, payloadCols);
   targetRange.setValues(finalPayload);
 
-  // 6. SAFE NAMED RANGE ASSIGNMENT
+  // 7. SAFE NAMED RANGE ASSIGNMENT
   const existingRange = ss.getNamedRanges().find(r => r.getName() === RANGE_NAME);
   if (existingRange) {
     existingRange.setRange(targetRange);
@@ -749,3 +928,80 @@ function generateReprocessedValueTable(ss) {
   LOG.info(`Done: ${outputRows.length} items processed and written in ${totalTimeSec}s.`);
 }
 
+function repairSdeSkillMap() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const skillSheet = ss.getSheetByName('SDE_SkillMap');
+  if (!skillSheet) {
+    throw new Error('Missing SDE_SkillMap sheet.');
+  }
+
+  const typeMap = getSdeTypeEngine(ss).byId;
+
+  // True EVE Reprocessing Skill by SDE groupID (post-2021 Ore Reprocessing rework)
+  const GROUP_TO_SKILL = {
+    // Simple Ore Processing (Veldspar, Scordite, Pyroxeres, Plagioclase)
+    462: 'Simple Ore Processing', 460: 'Simple Ore Processing',
+    459: 'Simple Ore Processing', 458: 'Simple Ore Processing',
+    // Coherent Ore Processing (Omber, Kernite, Jaspet, Hemorphite, Hedbergite)
+    469: 'Coherent Ore Processing', 457: 'Coherent Ore Processing',
+    456: 'Coherent Ore Processing', 455: 'Coherent Ore Processing',
+    454: 'Coherent Ore Processing',
+    // Variegated Ore Processing (Gneiss, Dark Ochre, Crokite)
+    467: 'Variegated Ore Processing', 453: 'Variegated Ore Processing',
+    452: 'Variegated Ore Processing',
+    // Complex Ore Processing (Bistot, Arkonor, Spodumain)
+    451: 'Complex Ore Processing', 450: 'Complex Ore Processing',
+    461: 'Complex Ore Processing',
+    // Mercoxit & Abyssal
+    468: 'Mercoxit Ore Processing',
+    1996: 'Abyssal Ore Processing',
+    // Moon Ores (Ubiquitous, Common, Uncommon, Rare, Exceptional)
+// Moon Ores (Exact in-game Resource Processing skills by rarity tier)
+    1884: 'Ubiquitous Moon Ore Processing',
+    1920: 'Common Moon Ore Processing',
+    1921: 'Uncommon Moon Ore Processing',
+    1922: 'Rare Moon Ore Processing',
+    1923: 'Exceptional Moon Ore Processing',
+    // Ice
+    465: 'Ice Processing'
+  };
+
+  // Read existing SDE_SkillMap (strip out non-reprocessable Gas Cloud Harvesting rows)
+  const existingData = skillSheet.getDataRange().getValues();
+  const skillMap = new Map();
+  for (let i = 1; i < existingData.length; i++) {
+    const tid = Number(existingData[i][0]);
+    const req = String(existingData[i][1] || '').trim();
+    if (tid > 0 && req && req.toLowerCase() !== 'gas cloud harvesting') {
+      skillMap.set(tid, req);
+    }
+  }
+
+  // Override all Asteroid / Moon / Ice types from SDE_invTypes
+  let updatedCount = 0;
+  for (const [rawId, info] of typeMap.entries()) {
+    const tid = Number(rawId);
+    const gid = Number(info.groupID) || 0;
+    const tName = String(info.typeName || '').toLowerCase();
+
+    if (tid <= 0) continue;
+
+    if (GROUP_TO_SKILL[gid]) {
+      skillMap.set(tid, GROUP_TO_SKILL[gid]);
+      updatedCount++;
+    } else if (tName.includes('aberrant ')) {
+      // Catch newer Triglavian/aberrant ores (Polycrase, Kangite, Moissanite, etc.)
+      skillMap.set(tid, 'Simple Ore Processing');
+      updatedCount++;
+    }
+  }
+
+  const outRows = [['typeID', 'requiredSkill']];
+  Array.from(skillMap.entries())
+    .sort((a, b) => a[0] - b[0])
+    .forEach(([tid, skill]) => outRows.push([tid, skill]));
+
+  skillSheet.clearContents();
+  skillSheet.getRange(1, 1, outRows.length, 2).setValues(outRows);
+  console.log(`Repaired SDE_SkillMap: ${updatedCount} ore/ice entries updated (${outRows.length - 1} total rows).`);
+}

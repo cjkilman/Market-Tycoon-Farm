@@ -787,12 +787,7 @@ function runUnifiedTycoonPipeline(ss, startTime) {
   let needsWakeUp = false;
 
   try {
-    // Engage anesthesia for Steps 1-5 so intermediate writes don't trigger sheet recalculation cascades
-    if (phase <= 5 && typeof pauseSheet === 'function') {
-      needsWakeUp = pauseSheet(ss);
-    }
-
-    // STEP 1
+    // STEP 1: Projected Cost Table (Sheet must be awake to read OverviewData)
     if (phase === 1 && !isTimeUp()) {
       log.info('Step 1/6: Projected Cost Table...');
       generateProjectedCostTable(ss);
@@ -800,7 +795,7 @@ function runUnifiedTycoonPipeline(ss, startTime) {
       SCRIPT_PROP.setProperty(PHASE_KEY, '2');
     }
 
-    // STEP 2
+    // STEP 2: Full BOM Data Calculation (Sheet must be awake to read ProductionList)
     if (phase === 2 && !isTimeUp()) {
       log.info('Step 2/6: Full BOM Data Calculation...');
       generateFullBOMData(ss);
@@ -808,7 +803,12 @@ function runUnifiedTycoonPipeline(ss, startTime) {
       SCRIPT_PROP.setProperty(PHASE_KEY, '3');
     }
 
-    // STEP 3
+    // --- ENGAGE ANESTHESIA FOR STEPS 3-5 ONLY ---
+    if (phase >= 3 && phase <= 5 && !isTimeUp() && typeof pauseSheet === 'function') {
+      needsWakeUp = pauseSheet(ss);
+    }
+
+    // STEP 3: Reprocessed Value Table
     if (phase === 3 && !isTimeUp()) {
       log.info('Step 3/6: Reprocessed Value Table...');
       generateReprocessedValueTable(ss);
@@ -816,7 +816,7 @@ function runUnifiedTycoonPipeline(ss, startTime) {
       SCRIPT_PROP.setProperty(PHASE_KEY, '4');
     }
 
-    // STEP 4
+    // STEP 4: Pending Reprocessing Yield
     if (phase === 4 && !isTimeUp()) {
       log.info('Step 4/6: Pending Reprocessing Yield...');
       generatePendingReprocessingYield(ss);
@@ -824,7 +824,7 @@ function runUnifiedTycoonPipeline(ss, startTime) {
       SCRIPT_PROP.setProperty(PHASE_KEY, '5');
     }
 
-    // STEP 5
+    // STEP 5: Calculating Consumption Velocity
     if (phase === 5 && !isTimeUp()) {
       log.info('Step 5/6: Calculating Consumption Velocity...');
       calculateConsumptionVelocity(ss);
@@ -832,15 +832,16 @@ function runUnifiedTycoonPipeline(ss, startTime) {
       SCRIPT_PROP.setProperty(PHASE_KEY, '6');
     }
 
-    // STEP 6
-    if (phase === 6 && !isTimeUp()) {
-      // Wake sheet before Step 6 so 'Manufaturing Inputs Effective Cost' formulas evaluate live
-      if (needsWakeUp && typeof wakeUpSheet === 'function') {
-        wakeUpSheet(ss);
-        needsWakeUp = false;
-        SpreadsheetApp.flush();
-      }
+    // --- WAKE UP SHEET BEFORE STEP 6 WITHOUT FORCED BAIL ---
+    if (needsWakeUp && typeof wakeUpSheet === 'function') {
+      wakeUpSheet(ss);
+      needsWakeUp = false;
+      SpreadsheetApp.flush();
+      log.info('Sheet woken up after Steps 3-5; continuing directly into Step 6.');
+    }
 
+    // STEP 6: Consolidated Requirements & Runway (Sheet is awake for live formulas)
+    if (phase === 6 && !isTimeUp()) {
       log.info('Step 6/6: Consolidated Requirements & Runway...');
       generateConsolidatedRequirements(ss);
       phase = 7;
@@ -862,10 +863,13 @@ function runUnifiedTycoonPipeline(ss, startTime) {
     return false;
   } finally {
     if (needsWakeUp && typeof wakeUpSheet === 'function') {
-      try { wakeUpSheet(ss); } catch (e) { }
+      try {
+        wakeUpSheet(ss);
+      } catch (e) { }
     }
   }
 }
+
 
 function trigger_runUnifiedTycoonPipeline() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();

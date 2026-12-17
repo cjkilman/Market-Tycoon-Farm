@@ -20,7 +20,6 @@ function GET_SDE_CONFIG() {
     { name: "SDE_industryActivityProducts", file: "industryActivityProducts.csv", cols: null },
     { name: "SDE_industryActivityProbabilities", file: "industryActivityProbabilities.csv", cols: ["typeID", "activityID", "productTypeID", "probability"] },
     { name: "SDE_invTypeMaterials", file: "invTypeMaterials.csv", cols: null },
-    { name: "SDE_invTypeMaterials", file: "invTypeMaterials.csv", cols: null },
     { name: "SDE_Bonuses", file: "specializedReprocessingBonuses.csv", cols: null },
     { name: "SDE_SkillMap", file: "SDE_oreProcessingGroups.csv", cols: null },
     { name: "SDE_invMetaTypes", file: "invMetaTypes.csv", cols: ["typeID", "metaGroupID", "parentTypeID"], cols: null },
@@ -397,15 +396,18 @@ function NUKE_LOADING_ISSUES(forceRefresh = false, providedSS = null) {
 
 /**
  * Generates List for Dumping Profitable Overstocks to Buy Orders
- * DYNAMIC: Uses Named Range 'g_market_settings' for EPS_PRICE.
- * ROI TARGET: Bottom Buy Price calculates based on A9 Minimal Margin floor.
- * SWEEP TARGET: Grabs high-margin items meeting or exceeding B9 threshold (30%+).
- * FILTER: Never shows losses. Stagnant items bypass margins only if liquidate is Checked.
- * MOMENTUM: Uses MACD memory cache to identify SPIKES and CRASHES for tactical dumping.
+ * - DYNAMIC: Uses Named Range 'g_market_settings' for EPS_PRICE.
+ * - ROI TARGET: Bottom Buy Price calculates based on A9 Minimal Margin floor (tax-adjusted).
+ * - SWEEP TARGET: Grabs high-margin items meeting or exceeding B9 threshold (25%-30%+).
+ * - LEGACY FLUSH: Cross-references NR_PROJECTED_BUILD_COSTS (Col 6 Market Cost) to flush stale legacy stock
+ *                 at >= 0% net break-even when replacement cost drops >= 10% below old acquisition cost.
+ * - FILTER: Never shows losses. Stagnant items bypass margins only if liquidate is Checked.
+ * - MOMENTUM: Uses MACD memory cache to identify SPIKES and CRASHES for tactical dumping.
  */
 function generateDumpToBuyOrder(ss, fullData) {
   const TARGET_SHEET = 'Dump to Buy';
   const CORP_ORDERS_SHEET = 'CorpOrdersCalc';
+  const MIN_LEGACY_OVERHANG_PCT = 0.10; // Require >= 10% cost drop before waiving A9 margin floor
 
   if (!ss) ss = SpreadsheetApp.getActiveSpreadsheet();
   const sheet = ss.getSheetByName(TARGET_SHEET);
@@ -414,12 +416,29 @@ function generateDumpToBuyOrder(ss, fullData) {
 
   const clean = (v) => (typeof v === 'number') ? v : parseFloat(String(v || 0).replace(/[^0-9.-]/g, '')) || 0;
 
-  // --- 1. FETCH MARKET SETTINGS & MACD RADAR ---
+  // --- 1. FETCH MARKET SETTINGS, MACD RADAR & PROJECTED MARKET COSTS ---
   const settingsMap = typeof getMarketSettingsMap === 'function' ? getMarketSettingsMap(ss) : new Map();
   const epsPrice = settingsMap.get("EPS_PRICE") || 0.01;
-  
-  // Fire up the memory-cached MACD radar for the entire sheet
   const macdMap = typeof getMACDMap === 'function' ? getMACDMap(ss) : new Map();
+
+  // Load Col 3 (Cost), Col 6 (Market Cost), and Col 7 (Legacy Spread %) from NR_PROJECTED_BUILD_COSTS
+  const projMarketMap = new Map();
+  try {
+    const projRange = ss.getRangeByName("NR_PROJECTED_BUILD_COSTS");
+    if (projRange) {
+      const projData = projRange.getValues();
+      for (let i = 1; i < projData.length; i++) {
+        const tid = Number(projData[i][0]);
+        if (tid > 0) {
+          projMarketMap.set(tid, {
+            blendedCost: clean(projData[i][2]),
+            marketCost: clean(projData[i][5]),
+            legacySpread: clean(projData[i][6])
+          });
+        }
+      }
+    }
+  } catch (e) { }
 
   // --- 2. DYNAMIC PARAMETER SCANNER ---
   const parseMargin = (val, fallback) => {
@@ -428,41 +447,38 @@ function generateDumpToBuyOrder(ss, fullData) {
     return num > 1 ? num / 100 : num;
   };
 
-  // A9 sets the baseline floor for Bottom Buy price calculations
   let filterMinMargin = parseMargin(sheet.getRange("A9").getValue(), 0.15);
-
-  // B9 sets the 30%+ high-margin target threshold for sweeping overstocks
   let filterMaxMargin = parseMargin(sheet.getRange("B9").getValue(), 0.30);
 
   const paramData = sheet.getRange("B4:B40").getValues();
   let filterGroupName = "";
-  let hubDaysBuyTarget = 7;
+  let minDaysInventory = null;
+  let targetDaysInventory = null;
   let liquidateStagnant = false;
 
-  for (let i = 0; i < paramData.length; i++) {
+  for (let i = 0; i < paramData.length - 1; i++) {
     const label = String(paramData[i][0]).trim().toLowerCase();
+    const nextVal = paramData[i + 1][0];
 
     if (label.includes("group slection") || label.includes("group selection")) {
-      filterGroupName = String(paramData[i + 1][0] || "").toLowerCase().trim();
-    }
-    else if (label.includes("min days of inventory")) {
-      hubDaysBuyTarget = parseFloat(paramData[i + 1][0]) || 7;
-    }
-    else if (label.includes("target days of inventory")) {
-      hubDaysBuyTarget = parseFloat(paramData[i + 1][0]) || 31;
-    }
-    else if (label.includes("liquidate stagnet") || label.includes("liquidate stagnant")) {
-      const val = paramData[i + 1][0];
-      liquidateStagnant = (val === true || String(val).toUpperCase() === "TRUE");
+      filterGroupName = String(nextVal || "").toLowerCase().trim();
+    } else if (label.includes("min days of inventory")) {
+      minDaysInventory = parseFloat(nextVal) || 7;
+    } else if (label.includes("target days of inventory")) {
+      targetDaysInventory = parseFloat(nextVal) || 31;
+    } else if (label.includes("liquidate stagnet") || label.includes("liquidate stagnant")) {
+      liquidateStagnant = (nextVal === true || String(nextVal).toUpperCase() === "TRUE");
     }
   }
 
-  // Fee + Tax overhead
+  // Use Min Days if configured for Dump-to-Buy cap, otherwise fall back to Target Days or 7
+  const hubDaysBuyTarget = minDaysInventory || targetDaysInventory || 7;
+
   let tax = 0.036;
   try {
     tax = ss.getRangeByName("TAX_RATE")?.getValue() || 0.036;
   } catch (e) { }
-  
+
   // IMMEDIATE SELL TO BUY ORDER = NO BROKER FEE. TAX ONLY.
   const netMultiplier = 1 - Number(tax);
 
@@ -533,22 +549,36 @@ function generateDumpToBuyOrder(ss, fullData) {
     const buildNow = clean(r[col.buildNow]);
     const signal = String(r[col.signal] || "").toUpperCase();
     const velocity = clean(r[col.effVelocity]);
+    const projInfo = projMarketMap.get(typeId) || { blendedCost: 0, marketCost: 0, legacySpread: 0 };
 
-    // PATCHED: Custom Effective Cost (Tycoon Override) takes absolute priority over API projection
+    // Reality floor protects old/seeded cost basis so you never dump at a realized loss
     let realityFloor = (effCost > epsPrice) ? effCost : ((buildNow > 0) ? buildNow : 0);
     if (realityFloor === 0 || hubBuy < epsPrice) continue;
 
-    // Bottom Buy calculates the price needed to hit your A9 baseline floor
-    const bottomBuyPrice = realityFloor * (1 + filterMinMargin);
-    if (hubBuy < bottomBuyPrice && !liquidateStagnant) continue;
-
-    // PATCHED MARGIN: Pure tax-adjusted financial reality using the true net multiplier
+    // Pure tax-adjusted financial reality against your actual cost floor
     const margin = ((hubBuy * netMultiplier) - realityFloor) / realityFloor;
+
+    // Measure how much cheaper fresh replacement stock is vs. old/seeded cost basis
+    const legacySpreadPct = projInfo.marketCost > 0
+      ? (realityFloor - projInfo.marketCost) / projInfo.marketCost
+      : 0;
+    const isLegacyOverhang = legacySpreadPct >= MIN_LEGACY_OVERHANG_PCT;
+
+    // Bottom Buy calculates the tax-adjusted price needed to hit your A9 baseline floor
+    const bottomBuyPrice = realityFloor * (1 + filterMinMargin) / netMultiplier;
+
+    // Gate: Normal/minor-drift items must clear A9 floor; true Legacy Overhang (>=10%) clears at >= 0% break-even
+    const minRequiredMargin = isLegacyOverhang ? 0 : filterMinMargin;
+    if (margin < minRequiredMargin && !liquidateStagnant) continue;
+
+    const marketReplMargin = projInfo.marketCost > 0
+      ? ((hubBuy * netMultiplier) - projInfo.marketCost) / projInfo.marketCost
+      : margin;
 
     // --- FILTERING LOGIC & HYBRID MACD ---
     let passesFilter = false;
     let trendOutput = signal || "-";
-    
+
     let isSpiking = false;
     let isCrashing = false;
     if (macdMap.has(typeId)) {
@@ -558,40 +588,40 @@ function generateDumpToBuyOrder(ss, fullData) {
     }
 
     const isStagnant = signal.includes("STAGNANT") || signal.includes("NO VOLUME");
-    
+
     // 1. DEAD STOCK / LIQUIDATION OVERRIDE
     if (isStagnant && liquidateStagnant) {
       if (margin >= 0) {
         passesFilter = true;
         trendOutput = "DEAD STOCK (BAILOUT)";
       }
-    } else {
-      // 2. SWEEP TRIGGER: Hits B9 (30%+)
-      if (margin >= filterMaxMargin) {
-        passesFilter = true;
-        
-        // HYBRID TACTICAL LABELS
-        if (isSpiking) {
-          trendOutput = "SPIKING (TAX TRADERS)";
-        } else if (isCrashing) {
-          trendOutput = "CRASHING (LIQUIDATE)";
-        } else {
-          trendOutput = "HEALTHY (DUMP)";
-        }
+    } else if (margin >= filterMaxMargin) {
+      // 2. STANDARD SWEEP TRIGGER: Hits B9 (25%-30%+)
+      passesFilter = true;
+      if (isSpiking) {
+        trendOutput = "SPIKING (TAX TRADERS)";
+      } else if (isCrashing) {
+        trendOutput = "CRASHING (LIQUIDATE)";
+      } else {
+        trendOutput = "HEALTHY (DUMP)";
       }
+    } else if (isLegacyOverhang && margin >= 0 && (isSpiking || marketReplMargin >= filterMaxMargin)) {
+      // 3. LEGACY FLUSH TRIGGER: Replacement cost dropped >= 10% below old stock basis,
+      //    replacement margin clears B9 (or MACD spikes), and old stock clears >= 0% break-even
+      passesFilter = true;
+      trendOutput = isSpiking ? "LEGACY FLUSH (SPIKE)" : "LEGACY FLUSH (RESET)";
     }
 
     if (passesFilter && margin < 5.0) {
       const warehouseQty = clean(r[col.whQty]);
       const marketCap = Math.floor(velocity * hubDaysBuyTarget);
 
-      // VOLUME CAP FIX: Respect the cap, don't dump infinity items if velocity is 0
       let dumpQty = 0;
       if (marketCap > 0) {
         dumpQty = Math.min(warehouseQty, marketCap);
       } else if (isStagnant && liquidateStagnant) {
         dumpQty = warehouseQty;
-      };
+      }
 
       if (dumpQty > 0) {
         dumpResults.push([
@@ -615,7 +645,7 @@ function generateDumpToBuyOrder(ss, fullData) {
   const START_ROW = 5;
   const initialMaxRows = sheet.getMaxRows();
   const neededRows = START_ROW + dumpResults.length - 1;
-  
+
   if (neededRows > initialMaxRows) {
     sheet.insertRowsAfter(initialMaxRows, neededRows - initialMaxRows);
   }
@@ -762,7 +792,7 @@ function generatePVPTrap(ss, fullData) {
   const sheet = ss.getSheetByName(TARGET_SHEET);
   const auditSheet = ss.getSheetByName(AUDIT_SHEET);
   const settings = getMarketSettingsMap(ss);
-  const minOrderValue = settings.get("Min Order Value");
+  const minOrderValue = settings.get("Min Order Value") || 500000;
 
   if (!sheet || !auditSheet) return;
 
@@ -785,6 +815,12 @@ function generatePVPTrap(ss, fullData) {
 
   let priceDeviationPct = clean(sheet.getRange("A6").getValue()) || 0;
   if (priceDeviationPct > 1) priceDeviationPct /= 100;
+
+  let tax = 0.036;
+  try {
+    tax = Number(ss.getRangeByName("TAX_RATE")?.getValue()) || 0.036;
+  } catch (e) { }
+  const netMultiplier = 1 - tax;
 
   // --- NITRO LOAD ---
   const rawDataValues = fullData || getOverviewData(ss);
@@ -815,6 +851,8 @@ function generatePVPTrap(ss, fullData) {
     mktQty: getIdx("Total Market Quantity"),
     effCost: getIdx("Effective Cost"),
     mfgCost: getIdx("Manufacturing Unit Cost"),
+    projCost: getIdx("Manufacturing Projected Unit Cost"),
+    mktCost: getIdx("Market Build Cost"),
     signal: getIdx("Signal"),
     sales30d: getIdx("30d Sales")
   };
@@ -877,15 +915,28 @@ function generatePVPTrap(ss, fullData) {
     const hubSell = clean(r[col.hubSell]);
     const hubBuy = clean(r[col.hubBuy]);
 
-    // Fallback to mfgCost if effCost is 0
+    // Cost hierarchy: Effective Cost -> Projected Build Cost -> Manufacturing Unit Cost
     const effCost = clean(r[col.effCost]);
+    const projCost = col.projCost > -1 ? clean(r[col.projCost]) : 0;
     const mfgCost = clean(r[col.mfgCost]);
-    const baseCost = effCost > 0 ? effCost : mfgCost;
+    const mktCost = col.mktCost > -1 ? clean(r[col.mktCost]) : 0;
+    const baseCost = effCost > 0 ? effCost : (projCost > 0 ? projCost : mfgCost);
+    if (baseCost <= 0) continue;
 
-    const floorPrice = baseCost * (1 + minROI);
+    // Legacy Overhang Flush: if Market Build Cost is lower than legacy baseCost,
+    // allow instant buy-wall dump at >= 0% net break-even on baseCost as long as
+    // replacement cost (mktCost) clears full minROI net of tax.
+    const isLegacyOverhang = mktCost > 0 && baseCost > mktCost;
+    const standardFloor = (baseCost * (1 + minROI)) / netMultiplier;
+    const legacyFlushFloor = Math.max(baseCost / netMultiplier, (mktCost * (1 + minROI)) / netMultiplier);
+    const floorPrice = isLegacyOverhang ? legacyFlushFloor : standardFloor;
 
-    // TARGET ACQUIRED: The Buy Wall clears our minimum ROI
+    // TARGET ACQUIRED: The Buy Wall clears our floor
     if (hubBuy >= floorPrice) {
+      if (isLegacyOverhang && hubBuy < standardFloor) {
+        finalSellAction = "TRAP: LEGACY FLUSH";
+      }
+
       let postPrice = 0;
       const manualPrice = clean(r[col.customPrice]);
 
@@ -926,7 +977,6 @@ function generatePVPTrap(ss, fullData) {
     sheet.getRange(4, 3, resultRows.length, 21).setValues(resultRows);
   }
 }
-
 
 /**
  * CONSOLIDATED NEED TO BUY QUERY (OPTIMIZED)
@@ -992,6 +1042,7 @@ function generateNeedToBuyQuery(ss, fullData, dumpedItems = new Set()) {
   const cSellPrice = col["Hub Sell Price"];
   const cSales30 = col["30d Sales"];
   const cSales5 = col["5d Sales"];
+  const cMarketCost = col["Market Build Cost"];
 
   const numIgnoreGroups = cfg.ignoreGroups.length;
   let results = [];
@@ -1021,9 +1072,12 @@ function generateNeedToBuyQuery(ss, fullData, dumpedItems = new Set()) {
     const restockNeed = Math.round(Math.ceil(velocity * cfg.targetDays) - currentStock);
     if (restockNeed <= 0) continue;
 
-    // Gate 4: Cost & Profit Calculation
+    // Gate 4: Cost & Profit Calculation (Use Market Build Cost for reset builds)
     const buildNow = parseNum(row[cBuildNow]);
-    const entryCost = buildNow > 0 ? buildNow : parseNum(row[cEffCost]);
+    const marketCost = cMarketCost !== undefined ? parseNum(row[cMarketCost]) : 0;
+    const rawBuyAction = String(row[cBuyAction] || "BUY").toUpperCase();
+    const isResetBuild = rawBuyAction.includes("RESET") && marketCost > 0;
+    const entryCost = isResetBuild ? marketCost : (buildNow > 0 ? buildNow : parseNum(row[cEffCost]));
     if (entryCost <= 0) continue; // Prevent division by zero
 
     const sellPrice = parseNum(row[cSellPrice]);
@@ -1047,7 +1101,7 @@ function generateNeedToBuyQuery(ss, fullData, dumpedItems = new Set()) {
     // Gate 5: Minimum Margin Check
     if (netMargin < cfg.minMargin) continue;
 
-    const buyAction = isTrap ? "SKIP (TRAP)" : String(row[cBuyAction] || "BUY").toUpperCase();
+    const buyAction = isTrap ? "SKIP (TRAP)" : rawBuyAction;
     const totalProfit = unitProfit * restockNeed;
 
     results.push({

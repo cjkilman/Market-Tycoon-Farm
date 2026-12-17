@@ -24,14 +24,14 @@ const [MAX_CHUNK_SIZE, MIN_CHUNK_SIZE, SOFT_LIMIT_MS, RESCHEDULE_DELAY_MS]
 var NITRO_CONFIG = {
   // --- Shared Stability Settings ---
   TARGET_WRITE_TIME_MS: 3000,
-  MAX_FACTOR: 1.8,             // Conservative growth (don't grow chunks too fast)
-  THROTTLE_THRESHOLD_MS: -1,   // Disable standard throttling (rely on adaptive)
-  THROTTLE_PAUSE_MS: 30000,     // Long pause if we hit a wall
+  MAX_FACTOR: 1.8,               // Conservative growth (don't grow chunks too fast)
+  THROTTLE_THRESHOLD_MS: 999999, // Properly disabled (rely on adaptive sizing)
+  THROTTLE_PAUSE_MS: 30000,      // Long pause only if threshold is actually exceeded
   LAG_SPIKE_THRESHOLD_MS: 60000,
 
   // --- Baseline Defaults (Override these in Worker if needed) ---
   MAX_CELLS_PER_CHUNK: 40000,
-  SOFT_LIMIT_MS: 280000,       // 4.5 Minutes
+  SOFT_LIMIT_MS: 280000,         // 4.5 Minutes
   MIN_CHUNK_SIZE: 500,
   MAX_CHUNK_SIZE: 4000
 };
@@ -89,6 +89,42 @@ function _getColIndexMap(headers, requiredHeaders) {
   return col;
 }
 
+function _isoDate(d) {
+  if (!d) return "";
+  const validDate = new Date(d);
+  return !isNaN(validDate.getTime()) ? validDate : "";
+}
+
+/**
+ * Robust Named Range lookup supporting both 2 arguments (name, fallback)
+ * and 3 arguments (ss, name, fallback).
+ */
+function _getNamedOr_(arg1, arg2, arg3) {
+  let ss, name, fallback;
+  if (typeof arg1 === 'object' && arg1 !== null) {
+    ss = arg1;
+    name = arg2;
+    fallback = arg3;
+  } else {
+    ss = SpreadsheetApp.getActiveSpreadsheet();
+    name = arg1;
+    fallback = arg2;
+  }
+
+  if (!ss || typeof ss.getRangeByName !== 'function') return fallback;
+  if (!name || typeof name !== 'string') return fallback;
+
+  try {
+    const range = ss.getRangeByName(name);
+    if (!range) return fallback;
+    const val = range.getValue();
+    if (val === '' || val === null || val === undefined) return fallback;
+    return typeof val === 'string' ? val.trim() : val;
+  } catch (e) {
+    return fallback;
+  }
+}
+
 /**
  * In-Memory Execution Cache for MACD Radar
  * Prevents redundant spreadsheet calls when multiple scripts run in sequence.
@@ -106,18 +142,18 @@ function getMACDMap(ss, rangeName = "NR_BLENDED_COST") {
     return _globalMacdCache;
   }
 
-  if (!ss) ss = SpreadsheetApp.getActiveSpreadsheet();
+  ss = (ss && typeof ss.getSheetByName === 'function') ? ss : SpreadsheetApp.getActiveSpreadsheet();
   const macdMap = new Map();
 
   try {
     const range = ss.getRangeByName(rangeName);
-    if (!range) return macdMap; 
+    if (!range) return macdMap;
 
     const data = range.getValues();
     if (data.length < 2) return macdMap;
 
     const headers = data[0].map(h => String(h).toLowerCase().trim());
-    
+
     // Dynamically grab columns
     const cId = headers.indexOf("type_id");
     const c3d = headers.indexOf("unit_3d");
@@ -150,20 +186,20 @@ function getMACDMap(ss, rangeName = "NR_BLENDED_COST") {
           }
         }
 
-        macdMap.set(typeId, { 
-          p3: p3, 
-          p7: p7, 
-          p30: p30, 
-          isSpiking: isSpiking, 
-          isCrashing: isCrashing, 
-          trend: trend 
+        macdMap.set(typeId, {
+          p3: p3,
+          p7: p7,
+          p30: p30,
+          isSpiking: isSpiking,
+          isCrashing: isCrashing,
+          trend: trend
         });
       }
     }
-    
+
     // 2. SAVE TO CACHE: Store the finished map in memory before returning it.
     _globalMacdCache = macdMap;
-    
+
   } catch (e) {
     console.error(`[MACD Engine] Failed to build map for ${rangeName}: ` + e);
   }
@@ -214,7 +250,7 @@ function checkNetworkLock() {
     const esiStatus = ESI.getLockStatus();
     if (esiStatus.locked) { // <--- Added the missing opening curly brace here
       console.warn("Network Lock Active (ESI): " + esiStatus.type);
-      return esiStatus; 
+      return esiStatus;
     }
   }
 
@@ -232,11 +268,11 @@ function checkNetworkLock() {
 
 function masterNetworkReset() {
   console.log("Initiating Master Network Reset...");
-  
+
   // 1. Reset ESI Locks
   if (typeof ESI !== 'undefined' && typeof ESI.reset === 'function') {
     ESI.reset();
-    } else {
+  } else {
     console.warn("GESI/ESI reset function not found. Skipping ESI reset.");
   }
 
@@ -255,7 +291,7 @@ function masterNetworkReset() {
  * Bulletproof against row/column insertions.
  */
 function getMarketSettingsMap(ss) {
-  if (!ss) ss = SpreadsheetApp.getActiveSpreadsheet();
+  ss = (ss && typeof ss.getSheetByName === 'function') ? ss : SpreadsheetApp.getActiveSpreadsheet();
 
   const range = ss.getRangeByName("g_market_settings");
   const map = new Map();
@@ -313,7 +349,7 @@ function prepareTempSheet(ss, sheetName, headers) {
   if (!ss || typeof ss.getSheetByName !== 'function') {
     ss = SpreadsheetApp.getActiveSpreadsheet();
   }
-  
+
   var sheet = ss.getSheetByName(sheetName);
 
   if (sheet) {
@@ -335,10 +371,10 @@ function prepareTempSheet(ss, sheetName, headers) {
     try {
       var headerRow = Array.isArray(headers[0]) ? headers[0] : headers;
       var requiredCols = headerRow.length;
-      
+
       sheet.getRange(1, 1, 1, requiredCols).setValues([headerRow]);
       sheet.setFrozenRows(1);
-      
+
       // THE GUILLOTINE: Destroy all unused columns
       var maxCols = sheet.getMaxColumns();
       if (maxCols > requiredCols) {
@@ -986,13 +1022,13 @@ function guardedSheetTransaction(fn, timeoutMs) {
 
   try {
     const result = fn();
-    
+
     // TRAP FIXED: If the inner function returned an explicit failure object, propagate it!
     if (result && typeof result === 'object' && result.success === false) {
-      return { 
-        success: false, 
+      return {
+        success: false,
         error: result.error || result.errorMessage || "Inner transaction returned failure.",
-        state: result 
+        state: result
       };
     }
 
